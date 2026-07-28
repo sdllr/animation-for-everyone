@@ -1,6 +1,8 @@
 'use client';
 import FieldItem from './FieldItem';
-import type { PlanningData, PlanningStatuses, WorkType } from '@/types';
+import CharacterListField from './CharacterListField';
+import ProtagonistField from './ProtagonistField';
+import type { Character, PlanningData, PlanningStatuses, WorkType } from '@/types';
 
 const WORK_TYPE_OPTIONS: { value: WorkType; label: string }[] = [
   { value: 'undecided',   label: '미정' },
@@ -10,8 +12,11 @@ const WORK_TYPE_OPTIONS: { value: WorkType; label: string }[] = [
   { value: 'feature',     label: '장편(극장판)' },
 ];
 
+// 문자열 값 필드만 일반 FieldItem으로 렌더한다 (protagonist·characters는 인물 카드라 별도 컴포넌트)
+export type StringFieldKey = Exclude<keyof PlanningData, 'characters' | 'protagonist'>;
+
 type FieldConfig = {
-  key: keyof PlanningData;
+  key: StringFieldKey;
   label: string;
   rows?: number;
   placeholder?: string;
@@ -33,19 +38,19 @@ export const FIELDS: FieldConfig[] = [
   { key: 'targetAudience', label: '타깃 시청자', rows: 2, placeholder: '예: 15~24세 중심, 판타지 액션을 선호하는 시청자' },
   { key: 'episodeCount',   label: '회차 수', placeholder: '미정' },
   { key: 'runtime',        label: '러닝타임', placeholder: '미정' },
-  { key: 'protagonist',    label: '주인공', rows: 2 },
-  { key: 'keyCharacters',  label: '주요 등장인물', rows: 3 },
 ];
 
 interface Props {
   planning: PlanningData;
   statuses: PlanningStatuses;
   locked?: boolean;  // 시작 잠금 — AI와 첫 대화 전까지 직접 입력 비활성
-  onChange: (key: keyof PlanningData, value: string) => void;
+  onChange: (key: StringFieldKey, value: string) => void;
+  onProtagonistChange: (protagonist: Character) => void;
+  onCharactersChange: (characters: Character[]) => void;
   onToggleConfirm: (key: keyof PlanningData) => void;
 }
 
-export default function PlanningPanel({ planning, statuses, locked = false, onChange, onToggleConfirm }: Props) {
+export default function PlanningPanel({ planning, statuses, locked = false, onChange, onProtagonistChange, onCharactersChange, onToggleConfirm }: Props) {
   return (
     <div className="w-full h-full flex flex-col bg-white overflow-hidden">
       <div className="px-5 py-4 border-b border-gray-100">
@@ -73,6 +78,20 @@ export default function PlanningPanel({ planning, statuses, locked = false, onCh
             onToggleConfirm={() => onToggleConfirm(f.key)}
           />
         ))}
+        <ProtagonistField
+          protagonist={planning.protagonist}
+          status={statuses.protagonist}
+          disabled={locked}
+          onChange={onProtagonistChange}
+          onToggleConfirm={() => onToggleConfirm('protagonist')}
+        />
+        <CharacterListField
+          characters={planning.characters ?? []}
+          status={statuses.characters}
+          disabled={locked}
+          onChange={onCharactersChange}
+          onToggleConfirm={() => onToggleConfirm('characters')}
+        />
       </div>
     </div>
   );

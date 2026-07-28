@@ -1,36 +1,200 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Animation for Everyone
 
-## Getting Started
+웹소설·웹툰 원작 IP를 애니메이션으로 기획하는 과정을 AI와 함께 진행하는 웹 앱입니다.
+원작 조사부터 권/화 정리, 기획서 작성, 회차별 시리즈 구성까지 한 프로젝트 안에서 이어집니다.
 
-First, run the development server:
+## 무엇을 하는 앱인가
+
+애니메이션 기획 실무는 보통 이 순서로 흘러갑니다.
+
+1. 원작이 어떤 작품인지 조사한다 (시장 반응, 경쟁작, 독자층)
+2. 원작을 권/화 단위로 정리해 어디에 무슨 사건이 있는지 찾을 수 있게 만든다
+3. 그 근거로 기획서를 쓴다 (로그라인, 차별화 포인트, 타깃)
+4. 목표 분량에 맞춰 원작의 어느 범위를 몇 화에 넣을지 배분한다
+
+이 앱은 각 단계를 탭으로 나누고, 앞 단계에서 채운 내용을 뒤 단계의 AI 프롬프트에 근거로 넘깁니다.
+그래서 시리즈 구성 단계의 AI는 "일반적인 조언"이 아니라 이 작품의 원작 요약과 기획 의도를 보고 답합니다.
+
+## 탭 구성
+
+### 리서치
+
+원작 IP 분석 보고서를 만듭니다. 작품 개요, 플랫폼별 지표(조회수·평점), 독자 반응, 독자층 프로파일,
+각색 관점 시사점을 채웁니다. 경쟁작은 작품마다 카드로 관리하며 웹 검색 기반 상세 분석을 붙일 수 있습니다.
+
+플랫폼 공식 지표는 **AI가 채우지 않습니다.** 조회수·평점처럼 틀리면 기획 판단을 망치는 수치는
+직접 확인한 값만 넣도록 분리해 뒀습니다.
+
+### 원작 아카이브
+
+원작을 권 → 화 트리로 정리합니다. 화마다 요약·등장인물·핵심 장면 태그를 남기면,
+"○○가 각성하는 장면 몇 화야?" 같은 질문에 AI가 정리된 인덱스에서 찾아 "N권 M화"로 답합니다.
+인덱스에 없으면 지어내지 않고 모른다고 답합니다.
+
+이 아카이브가 시리즈 구성의 근거가 되므로, 구성 전에 먼저 채워야 합니다.
+
+### 기획
+
+대화하며 기획 항목을 채웁니다. 로그라인, 주제, 기획 의도, 차별화 포인트, 비주얼 스타일,
+주인공과 주요 등장인물 등. 항목마다 확정/추론/미정 상태를 표시합니다.
+
+방향을 정하기 어려울 때는 A/B/C 세 가지 기획안을 받아 비교하고, 고른 안을 기획 항목에 반영할 수 있습니다.
+
+### 시리즈 구성
+
+원작 아카이브와 목표 러닝타임을 근거로 회차 배분을 설계합니다. 2단계로 진행됩니다.
+
+**1단계 — 구성 방향 3안 비교**
+
+성격이 다른 세 방향을 나란히 놓고 고릅니다.
+
+- **A 원작 완주형** — 원작 전체를 이 시즌에 다 담는다
+- **B 시즌 분할형** — 앞부분만 깊게 다루고 나머지는 다음 시즌으로
+- **C 재구성형** — 시간순·에피소드 순서를 재배치하거나 통합
+
+각 안에는 커버 범위, **이 범위로 끊은 근거**, 분량 적합도(여유/적정/과밀),
+시즌 마무리 지점과 그 끝이 남기는 궁금증, 장단점이 붙습니다.
+
+"이 범위로 끊은 근거"는 러닝타임 환산 계산식입니다. 방송 1화 24분은 OP·ED를 빼면 본편 20~21분이고,
+웹툰 1화는 본편 4~6분, 웹소설 1화(5,000자)는 5~7분, 단행본 1권은 45~70분 정도가 기준값입니다.
+AI는 이 기준을 원작 밀도(대사 위주인지 액션 위주인지)로 보정한 뒤,
+**어떤 기준을 썼고 왜 보정했으며 그래서 1화에 원작 몇 화가 들어가는지**를 계산식으로 밝힙니다.
+
+원작을 억지로 밀어 넣어야 하는 안은 솔직히 "과밀"로 표시됩니다.
+
+**2단계 — 고른 안을 구성표로 펼치기**
+
+48화짜리 2쿨처럼 긴 시즌은 한 번에 만들면 AI 출력 한도에 걸려 중간에 잘립니다.
+그래서 **아크를 단위로 나눠서** 순서대로 만듭니다.
+
+1. **뼈대** — 구성 총평 + 아크 구조 (아크 하나가 12화를 넘지 않게 분할)
+2. **아크별 회차** — 아크마다 따로 호출. 진행 상황이 화면에 표시되고, 아크가 채워지는 대로 반영됩니다
+3. **설계 노트** — 완성된 구성표를 보고 정보 공개 설계 + 리스크 및 보완
+
+아크 하나가 실패해도 나머지는 남습니다. 실패한 아크만 알려주니 다시 시도하거나 직접 채우면 됩니다.
+
+**화별 구성표 보기**
+
+아크별로 접었다 펼 수 있고, 회차는 기본적으로 **한 줄(화 / 부제 / 핵심 사건)**로 보입니다.
+행을 클릭하면 그 회차만 펼쳐져 전체 항목을 편집합니다. 48화도 아크 4~5개로 묶이니
+아크 하나가 한 화면에 들어옵니다.
+
+화별 구성표에서 **원작 사용 범위**와 **핵심 사건**은 항상 채워집니다.
+나머지 네 항목은 생성 전에 체크박스로 넣을지 고릅니다.
+
+| 항목 | 용도 |
+| --- | --- |
+| 주요 장소 | 반복 사용 가능한 배경 파악 (제작 물량 가늠) |
+| 훅·클리프행어 | 다음 화를 보게 만드는 궁금증 |
+| 각색 메모 | 취사선택·압축·재배치·신설 판단 |
+| 제작 난이도 메모 | 신규 배경 수, 대규모 액션, 캐릭터 일관성 리스크 |
+
+적게 고를수록 응답 토큰이 남는 항목에 쏠려 각 항목이 더 촘촘해집니다.
+
+AI는 원작·기획에 있는 내용과 자기 제안을 구분해 표기합니다. 신설·재배치는 `[제안]`,
+근거 없이 채운 추정은 `[가정]` 태그가 붙습니다. 원작과 기획이 충돌하면 기획을 우선하되 충돌 사실을 밝힙니다.
+
+## 내보내기
+
+TXT 또는 PDF로 저장합니다. 범위는 전체 / 기획만 / 리서치만 / **시리즈 구성만** 중에 고릅니다.
+
+PDF는 한글이 깨지지 않도록 화면을 실제 렌더링해 이미지로 캡처하는 방식입니다
+(jsPDF 기본 폰트가 한글을 지원하지 않음). 페이지를 나눌 때 문장 중간이 잘리지 않게
+빈 줄을 찾아 자릅니다.
+
+## AI 모델
+
+탭마다 모델을 골라 쓸 수 있습니다. Gemini Flash, Claude(Haiku/Sonnet/Fable 5),
+GPT(4o mini / 4o / 4.5 / 5.6 Sol·Luna·Terra).
+
+프로바이더별 예산 상한을 걸어두면 초과 시 호출이 잠깁니다. 화면 하단에서 누적 토큰과 예상 비용을 확인할 수 있습니다.
+
+## 기술 스택
+
+- **Next.js 16** (App Router, Turbopack) / React 19 / TypeScript
+- **Tailwind CSS 4**
+- **Supabase** — Google OAuth 로그인, 프로젝트 저장(Postgres + RLS), 원본 파일 저장(Storage)
+- **AI SDK** — `@anthropic-ai/sdk`, `openai`, `@google/generative-ai`
+- **jsPDF + html2canvas** — PDF 내보내기
+
+## 시작하기
+
+### 1. 의존성 설치
+
+```bash
+npm install
+```
+
+### 2. 환경 변수
+
+프로젝트 루트에 `.env.local`을 만들고 채웁니다.
+
+```
+GEMINI_API_KEY=
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
+```
+
+### 3. Supabase 준비
+
+- Supabase 대시보드 > SQL Editor에서 `supabase/schema.sql`을 전체 실행합니다.
+  `projects` 테이블과 RLS 정책(내 프로젝트만 조회·수정·삭제)이 만들어집니다.
+- Authentication > Providers에서 **Google**을 켭니다.
+- Authentication > URL Configuration의 Redirect URLs에 접속할 주소를 등록합니다.
+  로컬은 `http://localhost:3000`.
+
+### 4. 개발 서버
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+http://localhost:3000 에서 확인합니다.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 스크립트
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| 명령 | 설명 |
+| --- | --- |
+| `npm run dev` | 개발 서버 (Turbopack) |
+| `npm run build` | 프로덕션 빌드 |
+| `npm start` | 빌드 결과 실행 |
+| `npm run lint` | ESLint |
 
-## Learn More
+## 배포
 
-To learn more about Next.js, take a look at the following resources:
+Vercel Git 연동으로 배포합니다.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- 환경 변수 5개를 Production·Preview 양쪽에 등록해야 합니다.
+- **프리뷰 배포는 URL이 매번 달라집니다.** Supabase Redirect URLs에 그 주소를 등록하지 않으면
+  Google 로그인 리다이렉트가 실패합니다.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## 폴더 구조
 
-## Deploy on Vercel
+```
+app/
+  api/
+    chat/route.ts            AI 대화·구성 생성 (탭별 시스템 프롬프트)
+    analyze-source/route.ts  업로드한 원작 원문 분석
+  components/                패널·카드 UI
+  page.tsx                   전체 상태와 탭 전환
+lib/
+  project.ts                 프로젝트 생성·정규화 (AI 응답 보정 포함)
+  export.ts                  TXT/PDF 내보내기
+  models.ts / budgets.ts     모델 목록·프로바이더별 예산
+  usage.ts / budgetGuard.ts  토큰 사용량 집계·예산 잠금
+  supabase/                  Supabase 클라이언트
+  hooks/                     프로젝트 목록·사용량 훅
+types/index.ts               데이터 구조 정의
+supabase/schema.sql          테이블·RLS 정책
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## 데이터 구조 메모
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+프로젝트 하나가 `projects.data` (JSONB) 한 행에 통째로 들어갑니다.
+필드를 새로 추가해도 구버전 프로젝트가 깨지지 않도록, 불러올 때 `lib/project.ts`의
+정규화 함수가 빠진 필드를 기본값으로 채웁니다.
+
+반대로 **정규화 함수가 모르는 필드는 저장 시 사라집니다.** 필드 이름을 바꾸거나 없앨 때는
+기존 데이터가 어떻게 되는지 먼저 확인하세요.

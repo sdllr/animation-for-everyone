@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 
-export type ExportScope = 'research' | 'planning' | 'all';
+export type ExportScope = 'research' | 'planning' | 'series' | 'all';
 export type ExportFormat = 'txt' | 'pdf';
 
 interface Props {
@@ -61,6 +61,7 @@ export default function AppHeader({ title, saved, onTitleChange, onSave, onExpor
                 <option value="all">전체</option>
                 <option value="planning">기획만</option>
                 <option value="research">리서치만</option>
+                <option value="series">시리즈 구성만</option>
               </select>
 
               <p className="text-[10px] font-semibold text-gray-400 mb-1">형식</p>

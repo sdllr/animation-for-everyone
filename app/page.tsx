@@ -5,12 +5,18 @@ import type {
   Message, PlanningData, PlanningStatuses,
   ResearchData, ResearchStatuses, ResearchMode, PlatformMetric,
   ProjectTab, Project, UploadedSource, PendingChange,
-  OriginalArchive, ArchiveVolume, ArchiveChapter, CompetitorWork,
+  OriginalArchive, ArchiveVolume, ArchiveChapter, CompetitorWork, Character,
+  SeriesPlan, EpisodePlan, SeriesProposal, SeriesSkeleton, EpisodeOptionalField,
 } from '@/types';
-import { defaultPlanningData, defaultResearchData } from '@/types';
+import { defaultPlanningData, defaultResearchData, DEFAULT_EPISODE_FIELDS } from '@/types';
 import { PLANNING_FIRST, RESEARCH_FIRST, ARCHIVE_FIRST, getMockProposals } from '@/lib/mock';
 import { MODELS, type ModelId } from '@/lib/models';
-import { createProject, duplicateProject } from '@/lib/project';
+import {
+  createProject, duplicateProject, normalizeCharacters, normalizeCharacter,
+  normalizeEpisodes, normalizeSeriesPlan, extractSeriesPlanFromText,
+  normalizeSeriesProposals, extractProposalsFromText,
+  normalizeSkeletons, extractSkeletonsFromText, stripJsonBlocks,
+} from '@/lib/project';
 import { type TokenUsage, estimateCostUsd } from '@/lib/usage';
 import { PROVIDER_OF_MODEL } from '@/lib/budgets';
 import { createClient } from '@/lib/supabase/client';
@@ -20,10 +26,11 @@ import { useProviderUsage } from '@/lib/hooks/useProviderUsage';
 import Sidebar from './components/Sidebar';
 import AppHeader, { type ExportScope, type ExportFormat } from './components/AppHeader';
 import UsageSummary from './components/UsageSummary';
-import PlanningPanel, { FIELDS as PLANNING_FIELDS } from './components/PlanningPanel';
+import PlanningPanel, { FIELDS as PLANNING_FIELDS, type StringFieldKey } from './components/PlanningPanel';
 import type { WorkType } from '@/types';
 import ResearchPanel, { RESEARCH_SECTIONS, type DiscoverResult } from './components/ResearchPanel';
 import ArchivePanel from './components/ArchivePanel';
+import SeriesPanel from './components/SeriesPanel';
 import ProposalCard from './components/ProposalCard';
 import ChangeProposalCard from './components/ChangeProposalCard';
 import AuthModal from './components/AuthModal';
@@ -99,6 +106,19 @@ export default function Home() {
   const [archive, setArchive]                    = useState<OriginalArchive>({ volumes: [] });
   const [archiveMsgs, setArchiveMsgs]            = useState<Message[]>([{ role: 'assistant', content: ARCHIVE_FIRST }]);
   const [archiveLoading, setArchiveLoading]      = useState(false);
+
+  // 시리즈 구성 (A/B/C 방향안 → 선택 → 회차 배분)
+  const [seriesPlan, setSeriesPlan]              = useState<SeriesPlan>({ episodes: [] });
+  const [seriesGenerating, setSeriesGenerating]  = useState(false);
+  const [seriesNote, setSeriesNote]              = useState('');
+  const [seriesProposals, setSeriesProposals]    = useState<SeriesProposal[]>([]);
+  const [expandingLabel, setExpandingLabel]      = useState<string | null>(null);  // 회차 배분 중인 안
+  const [seriesProgress, setSeriesProgress]      = useState('');   // 아크별 생성 진행 상황
+  const [seriesSkeletons, setSeriesSkeletons]    = useState<SeriesSkeleton[]>([]);       // 시즌 뼈대 3안
+  const [chosenProposal, setChosenProposal]      = useState<SeriesProposal | null>(null); // 고른 구성 방향
+  const [arcBusy, setArcBusy]                    = useState<number | null>(null);        // 개별 재생성 중인 아크
+  // 화별 구성표에 넣을 선택 항목 (원작 사용 범위·핵심 사건은 항상 들어가므로 여기 없음)
+  const [episodeFields, setEpisodeFields]        = useState<EpisodeOptionalField[]>(DEFAULT_EPISODE_FIELDS);
 
   // UI
   const [input, setInput]         = useState('');
@@ -218,7 +238,16 @@ export default function Home() {
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, planningMsgs, planning, planningStatuses, researchMsgs, research, researchStatuses, researchMode, uploadedSources, pendingChanges, archive, archiveMsgs]);
+  }, [title, planningMsgs, planning, planningStatuses, researchMsgs, research, researchStatuses, researchMode, uploadedSources, pendingChanges, archive, archiveMsgs, seriesPlan]);
+
+  /* ── 예산 소진 모델 자동 회피 ──
+     선택된 모델의 프로바이더 예산이 소진되면(서버도 차단하지만) 예산이 남은 모델로 자동 전환해
+     소진된 프로바이더가 아예 호출되지 않도록 한다. */
+  useEffect(() => {
+    if (providerUsagePct[PROVIDER_OF_MODEL[model]] < 100) return;
+    const fallback = MODELS.find((m) => providerUsagePct[PROVIDER_OF_MODEL[m.id as ModelId]] < 100);
+    if (fallback && fallback.id !== model) setModel(fallback.id as ModelId);
+  }, [providerUsagePct, model]);
 
   /* ── 프로젝트 로드 ── */
   /* 이미 저장된 데이터에 남아 있는 Claude 웹 검색 인용 태그(<cite index="…">…</cite>)를 불러올 때 정리.
@@ -238,7 +267,12 @@ export default function Home() {
     setTitle(p.title);
     setTab(p.selectedTab);
     setPlanningMsgs([...p.planningMessages]);
-    setPlanning(stripCitationTags({ ...defaultPlanningData, ...p.planning }));
+    // 구버전(주요 등장인물이 단일 문자열 keyCharacters)도 인물 항목 배열로 마이그레이션
+    const rawPlanning = (p.planning ?? {}) as { protagonist?: unknown; characters?: unknown; keyCharacters?: unknown };
+    const mergedPlanning = stripCitationTags({ ...defaultPlanningData, ...p.planning });
+    mergedPlanning.protagonist = normalizeCharacter(rawPlanning.protagonist);
+    mergedPlanning.characters = normalizeCharacters(rawPlanning.characters ?? rawPlanning.keyCharacters);
+    setPlanning(mergedPlanning);
     setPlanningStatuses({ ...p.planningStatuses });
     setResearchMsgs([...p.researchMessages]);
     // 필드 구조가 바뀌기 전에 저장된 프로젝트도 새 필드가 빈 문자열로 채워지도록 병합
@@ -250,6 +284,14 @@ export default function Home() {
     // 구버전 프로젝트엔 archive가 없으므로 기본값으로 병합
     setArchive(p.archive ?? { volumes: [] });
     setArchiveMsgs(p.archiveMessages?.length ? [...p.archiveMessages] : [{ role: 'assistant', content: ARCHIVE_FIRST }]);
+    // 구버전 프로젝트엔 seriesPlan이 없으므로 정규화해서 병합 (적용안 근거도 함께 복원)
+    const loadedSeries = normalizeSeriesPlan(p.seriesPlan);
+    setSeriesPlan(loadedSeries);
+    setEpisodeFields(loadedSeries.fields ?? DEFAULT_EPISODE_FIELDS);
+    setSeriesNote('');
+    setSeriesProposals([]);
+    setSeriesSkeletons([]);
+    setChosenProposal(loadedSeries.appliedProposal ?? null);
     setSaved(true);
   }
 
@@ -301,6 +343,7 @@ export default function Home() {
       pendingChanges: [...pendingChanges],
       archive: { volumes: archive.volumes.map((v) => ({ ...v, chapters: [...v.chapters] })) },
       archiveMessages: archiveMsgs,
+      seriesPlan: { ...seriesPlan, episodes: seriesPlan.episodes.map((e) => ({ ...e })) },
     };
     try {
       await saveProject(updated);
@@ -344,7 +387,7 @@ export default function Home() {
 
   /* ── 내보내기: 범위(리서치/기획/전체) × 형식(TXT/PDF) ── */
   function handleExport(scope: ExportScope, format: ExportFormat) {
-    const sections = buildExportSections(scope, planning, research);
+    const sections = buildExportSections(scope, planning, research, seriesPlan);
     if (format === 'txt') exportAsTxt(sections, title);
     else exportAsPdf(sections, title, research.sentiment);
   }
@@ -386,16 +429,25 @@ export default function Home() {
       setPlanningMsgs((prev) => [...prev, { role: 'assistant', content: data.text }]);
       if (data.extracted) {
         const ext = data.extracted as Record<string, any>;
-        // 사용자가 확정한 필드는 이후 AI 추출로 덮어쓰지 않음
-        const keys = Object.keys(ext).filter((k) => ext[k] && planningStatuses[k] !== 'confirmed');
+        // 인물(주인공·등장인물)은 카드 구조라 별도 정규화 (문자열/객체 모두 대응, 빈 값이면 무시)
+        const extChars = 'characters' in ext ? normalizeCharacters(ext.characters) : null;
+        const hasChars = extChars !== null && extChars.length > 0 && planningStatuses.characters !== 'confirmed';
+        const extProt = 'protagonist' in ext && ext.protagonist ? normalizeCharacter(ext.protagonist) : null;
+        const hasProt = extProt !== null && (!!extProt.name || !!extProt.description || !!extProt.traits) && planningStatuses.protagonist !== 'confirmed';
+        // 사용자가 확정한 필드는 이후 AI 추출로 덮어쓰지 않음 (인물은 위에서 별도 처리)
+        const keys = Object.keys(ext).filter((k) => k !== 'characters' && k !== 'protagonist' && ext[k] && planningStatuses[k] !== 'confirmed');
         setPlanningStatuses((prev) => {
           const s = { ...prev };
           for (const k of keys) s[k] = 'inferred';
+          if (hasChars) s.characters = 'inferred';
+          if (hasProt) s.protagonist = 'inferred';
           return s;
         });
         setPlanning((prev) => {
           const u = { ...prev };
           for (const k of keys) (u as any)[k] = ext[k];
+          if (hasChars) u.characters = extChars!;
+          if (hasProt) u.protagonist = extProt!;
           return u;
         });
       }
@@ -582,6 +634,33 @@ export default function Home() {
     setSaved(false);
   }
 
+  function handleCharactersChange(characters: Character[]) {
+    setPlanning((prev) => ({ ...prev, characters }));
+    // 직접 편집하면 AI 추정/변경 제안 배지는 제거 (작성 중)
+    setPlanningStatuses((prev) => {
+      if (prev.characters === 'inferred' || prev.characters === 'suggested') {
+        const s = { ...prev };
+        delete s.characters;
+        return s;
+      }
+      return prev;
+    });
+    setSaved(false);
+  }
+
+  function handleProtagonistChange(protagonist: Character) {
+    setPlanning((prev) => ({ ...prev, protagonist }));
+    setPlanningStatuses((prev) => {
+      if (prev.protagonist === 'inferred' || prev.protagonist === 'suggested') {
+        const s = { ...prev };
+        delete s.protagonist;
+        return s;
+      }
+      return prev;
+    });
+    setSaved(false);
+  }
+
   function togglePlanningConfirm(key: keyof PlanningData) {
     setPlanningStatuses((prev) => {
       const s = { ...prev };
@@ -759,6 +838,238 @@ export default function Home() {
     setSaved(false);
   }
 
+  /* ── 시리즈 구성 (원작 사용 범위 → 회차 배분) ── */
+  function updateEpisode(id: string, patch: Partial<EpisodePlan>) {
+    setSeriesPlan((prev) => ({ ...prev, episodes: prev.episodes.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
+    setSaved(false);
+  }
+  function removeEpisode(id: string) {
+    setSeriesPlan((prev) => ({ ...prev, episodes: prev.episodes.filter((e) => e.id !== id) }));
+    setSaved(false);
+  }
+  function addEpisode() {
+    setSeriesPlan((prev) => ({
+      ...prev,
+      episodes: [...prev.episodes, {
+        id: crypto.randomUUID(),
+        number: String(prev.episodes.length + 1),
+        title: '', sourceRange: '', summary: '',
+        keyLocations: '', hook: '', adaptationNote: '', productionNote: '',
+      }],
+    }));
+    setSaved(false);
+  }
+
+  // 시리즈 구성 요청 공통 처리 — 아카이브·기획·리서치를 근거로 넘기고 응답 텍스트를 돌려준다
+  async function askSeries(
+    body: Record<string, unknown>,
+    usageLabel: string,
+  ): Promise<{ rawText: string; extracted: Record<string, unknown> }> {
+    const res = await fetch('/api/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model, context: 'series',
+        planningData: planning, researchData: research, archiveData: archive,
+        ...body,
+      }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    recordUsage(usageLabel, data.usage);
+    return {
+      rawText: typeof data.text === 'string' ? data.text : '',
+      extracted: (data.extracted ?? {}) as Record<string, unknown>,
+    };
+  }
+
+  // 1단계 — 성격이 다른 A/B/C 구성 방향안을 받는다 (회차 배분은 아직 하지 않음)
+  async function generateSeriesProposals() {
+    if (seriesGenerating) return;
+    if (!hasArchiveData) {
+      alert('원작 아카이브를 먼저 정리해주세요. 정리된 권/화 요약을 근거로 구성 방향을 잡아요.');
+      return;
+    }
+    setSeriesGenerating(true);
+    setSeriesNote('');
+    setSeriesProposals([]);
+    try {
+      const askMsg: Message[] = [{
+        role: 'user',
+        content: '정리된 원작 권/화 요약과 목표 분량(러닝타임)을 근거로, 성격이 다른 구성 방향안 3개를 제안해줘. 각 안이 원작 어디까지 커버하는지와 시즌을 어떻게 끝낼지 함께 알려줘.',
+      }];
+      const { rawText, extracted } = await askSeries(
+        { messages: askMsg, seriesStage: 'proposals' }, 'series-proposals',
+      );
+      // 서버가 파싱한 proposals 우선, 없으면 텍스트에서 직접 JSON을 찾아 파싱 (펜스 누락 대비)
+      let ps = normalizeSeriesProposals((extracted as { proposals?: unknown }).proposals);
+      if (ps.length === 0 && rawText) ps = extractProposalsFromText(rawText);
+      // 노트에는 사람이 읽을 설명만 — JSON/코드블록은 제거해 필드명이 그대로 노출되지 않게
+      const note = stripJsonBlocks(rawText);
+      setSeriesProposals(ps);
+      setSeriesNote(ps.length === 0
+        ? (note || '구성 방향안을 만들지 못했어요. 원작 아카이브가 충분히 정리되어 있는지 확인해주세요.')
+        : note);
+    } catch (e: any) {
+      alert(e?.message || '구성안 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
+    } finally {
+      setSeriesGenerating(false);
+      setSaved(false);
+    }
+  }
+
+  // 2단계 — 고른 방향의 시즌 뼈대(아크 구조)를 3안으로 받는다. 회차는 아직 만들지 않는다.
+  async function expandProposal(proposal: SeriesProposal) {
+    if (expandingLabel) return;
+    setExpandingLabel(proposal.label);
+    setSeriesProgress('시즌 뼈대 3안을 만드는 중…');
+    setSeriesSkeletons([]);
+    try {
+      const res = await askSeries({
+        messages: [{
+          role: 'user',
+          content: `${proposal.label}안(${proposal.title})으로 갈게. 이 방향 안에서 아크를 끊는 방식이 서로 다른 뼈대 3안을 제안해줘.`,
+        }],
+        seriesStage: 'skeleton', chosenProposal: proposal,
+      }, 'series-skeleton');
+
+      let ss = normalizeSkeletons((res.extracted as { skeletons?: unknown }).skeletons);
+      if (ss.length === 0 && res.rawText) ss = extractSkeletonsFromText(res.rawText);
+      const note = stripJsonBlocks(res.rawText);
+      if (ss.length === 0) {
+        setSeriesNote(note || '뼈대안을 만들지 못했어요. 다시 시도해보세요.');
+        return;
+      }
+      setSeriesSkeletons(ss);
+      setChosenProposal(proposal);
+      setSeriesNote(note);
+    } catch (e: any) {
+      alert(e?.message || '뼈대 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
+    } finally {
+      setExpandingLabel(null);
+      setSeriesProgress('');
+      setSaved(false);
+    }
+  }
+
+  // 아크 하나의 회차만 만든다 (최초 생성과 개별 재생성이 같은 경로를 쓴다).
+  // 앞 아크가 이미 쓴 원작 구간을 함께 넘겨 같은 구간이 두 번 배분되지 않게 한다.
+  async function generateArcEpisodes(
+    arcIndex: number,
+    plan: SeriesPlan,
+    proposal: SeriesProposal,
+  ): Promise<EpisodePlan[]> {
+    const arcs = plan.arcs ?? [];
+    const arc = arcs[arcIndex];
+    if (!arc) return [];
+    const assignedRanges = (plan.episodes ?? [])
+      .filter((e) => e.arcIndex !== undefined && e.arcIndex < arcIndex && e.sourceRange)
+      .map((e) => `${e.number}화: ${e.sourceRange}`)
+      .join('\n');
+
+    const res = await askSeries({
+      messages: [{
+        role: 'user',
+        content: `"${arc.name}" 아크(${arc.episodeRange})의 화별 구성표를 만들어줘. 이 아크 담당 화수만.`,
+      }],
+      seriesStage: 'arc', chosenProposal: proposal, episodeFields,
+      allArcs: arcs, targetArc: arc, seriesOverview: plan.overview ?? '', assignedRanges,
+    }, 'series-arc');
+
+    let eps = normalizeEpisodes((res.extracted as { episodes?: unknown }).episodes);
+    if (eps.length === 0 && res.rawText) eps = extractSeriesPlanFromText(res.rawText).episodes;
+    // 어느 아크 소속인지 표시해 두면 화면에서 접기·묶기를 화수 파싱 없이 할 수 있다
+    return eps.map((e) => ({ ...e, arcIndex }));
+  }
+
+  // 3~4단계 — 고른 뼈대의 아크를 순서대로 채우고, 끝나면 설계 노트를 붙인다.
+  async function chooseSkeleton(skeleton: SeriesSkeleton) {
+    if (expandingLabel || !chosenProposal) return;
+    const proposal = chosenProposal;
+    setExpandingLabel(skeleton.label);
+    try {
+      const arcs = skeleton.arcs;
+      let plan: SeriesPlan = {
+        episodes: [], arcs, overview: skeleton.overview,
+        fields: episodeFields,
+        appliedProposal: proposal,
+        appliedLabel: proposal.label,
+        appliedTitle: `${proposal.title} · ${skeleton.title}`,
+        runtimeBasis: proposal.runtimeBasis,
+        seasonEnding: proposal.seasonEnding,
+      };
+      setSeriesPlan(plan);
+      setSeriesSkeletons([]);   // 뼈대를 고른 뒤엔 카드를 치우고 구성표를 보여준다
+
+      const failed: string[] = [];
+      for (let i = 0; i < arcs.length; i++) {
+        setSeriesProgress(`아크 ${i + 1}/${arcs.length} — ${arcs[i].name || '이름 없음'} 배분 중…`);
+        const eps = await generateArcEpisodes(i, plan, proposal);
+        if (eps.length === 0) { failed.push(arcs[i].name || `아크 ${i + 1}`); continue; }
+        plan = { ...plan, episodes: [...plan.episodes, ...eps] };
+        setSeriesPlan(plan);   // 아크가 채워지는 과정을 바로 보여준다
+      }
+
+      if (plan.episodes.length === 0) {
+        setSeriesNote('회차를 만들지 못했어요. 다른 뼈대를 고르거나 다시 시도해보세요.');
+        return;
+      }
+
+      setSeriesProgress('정보 공개 설계와 리스크를 정리하는 중…');
+      const episodeTable = plan.episodes
+        .map((e) => `${e.number}화 ${e.title} — ${e.sourceRange} / ${e.summary}`)
+        .join('\n');
+      try {
+        const closingRes = await askSeries({
+          messages: [{ role: 'user', content: '이 구성표를 보고 정보 공개 설계와 리스크를 정리해줘.' }],
+          seriesStage: 'closing', chosenProposal: proposal, episodeTable,
+        }, 'series-closing');
+        const closing = normalizeSeriesPlan(closingRes.extracted);
+        plan = { ...plan, infoReveal: closing.infoReveal, risks: closing.risks };
+        setSeriesPlan(plan);
+      } catch { /* 설계 노트는 없어도 구성표는 쓸 수 있으므로 실패해도 진행 */ }
+
+      setSeriesNote(failed.length > 0
+        ? `${failed.join(', ')} 아크는 만들지 못했어요. 해당 아크의 "회차 만들기"를 눌러 다시 시도해주세요.`
+        : '');
+    } catch (e: any) {
+      alert(e?.message || '회차 배분 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
+    } finally {
+      setExpandingLabel(null);
+      setSeriesProgress('');
+      setSaved(false);
+    }
+  }
+
+  // 아크 하나만 다시 만든다 (비어 있는 아크 채우기 / 마음에 안 드는 아크 재생성).
+  async function regenerateArc(arcIndex: number) {
+    const proposal = seriesPlan.appliedProposal ?? chosenProposal;
+    if (arcBusy !== null || !proposal) return;
+    const arc = (seriesPlan.arcs ?? [])[arcIndex];
+    setArcBusy(arcIndex);
+    setSeriesProgress(`${arc?.name || `아크 ${arcIndex + 1}`} 회차를 만드는 중…`);
+    try {
+      const eps = await generateArcEpisodes(arcIndex, seriesPlan, proposal);
+      if (eps.length === 0) {
+        alert('이 아크의 회차를 만들지 못했어요. 잠시 후 다시 시도해주세요.');
+        return;
+      }
+      // 이 아크의 기존 회차만 걷어내고 새로 만든 것으로 갈아끼운다 (다른 아크는 그대로)
+      setSeriesPlan((prev) => {
+        const others = prev.episodes.filter((e) => e.arcIndex !== arcIndex);
+        const merged = [...others, ...eps].sort(
+          (a, b) => (a.arcIndex ?? 999) - (b.arcIndex ?? 999),
+        );
+        return { ...prev, episodes: merged };
+      });
+    } catch (e: any) {
+      alert(e?.message || '회차 생성 중 오류가 발생했습니다.');
+    } finally {
+      setArcBusy(null);
+      setSeriesProgress('');
+      setSaved(false);
+    }
+  }
+
   // 원작 원문(text 또는 pdfBase64)을 분석해 비어 있는 리서치 필드를 채운다.
   // 여러 권을 차례로 올릴 수 있으므로 이미 값이 있는 필드는 덮어쓰지 않는다(첫 업로드가 채우고 이후엔 보존).
   async function fillResearchFromSource(source: { text?: string; pdfBase64?: string }) {
@@ -877,23 +1188,35 @@ export default function Home() {
       };
 
       // ── 기획 필드 채우기 (빈 필드만, workType은 enum 값 검증) ──
-      const pExt = { ...(imported.planning ?? {}) };
+      const pExt = { ...(imported.planning ?? {}) } as Record<string, unknown>;
       const validWorkTypes: WorkType[] = ['undecided', 'original', 'adaptation', 'series', 'feature'];
       if (pExt.workType && !validWorkTypes.includes(pExt.workType as WorkType)) delete pExt.workType;
+      // 인물(주인공·등장인물)은 카드 구조라 문자열 병합에서 빼고 따로 정규화해 채운다 (기획이 비어있고 미확정일 때만)
+      const importedChars = 'characters' in pExt ? normalizeCharacters(pExt.characters) : [];
+      delete pExt.characters;
+      const applyChars = importedChars.length > 0 && (planning.characters ?? []).length === 0 && planningStatuses.characters !== 'confirmed';
+      const importedProt = 'protagonist' in pExt && pExt.protagonist ? normalizeCharacter(pExt.protagonist) : null;
+      delete pExt.protagonist;
+      const protEmpty = !planning.protagonist?.name && !planning.protagonist?.description && !planning.protagonist?.traits;
+      const applyProt = !!importedProt && (importedProt.name || importedProt.description || importedProt.traits) && protEmpty && planningStatuses.protagonist !== 'confirmed';
       const pKeys = (Object.keys(pExt) as (keyof PlanningData)[]).filter((k) => {
         if (!pExt[k] || planningStatuses[k] === 'confirmed') return false;
         if (k === 'workType') return planning.workType === 'undecided' && pExt.workType !== 'undecided';
         return !String(planning[k] ?? '').trim();
       });
-      if (pKeys.length > 0) {
+      if (pKeys.length > 0 || applyChars || applyProt) {
         setPlanning((prev) => {
           const u = { ...prev };
-          for (const k of pKeys) (u as Record<string, string>)[k] = pExt[k]!;
+          for (const k of pKeys) (u as Record<string, unknown>)[k] = pExt[k]!;
+          if (applyChars) u.characters = importedChars;
+          if (applyProt) u.protagonist = importedProt!;
           return u;
         });
         setPlanningStatuses((prev) => {
           const s = { ...prev };
           for (const k of pKeys) s[k] = 'inferred';
+          if (applyChars) s.characters = 'inferred';
+          if (applyProt) s.protagonist = 'inferred';
           return s;
         });
       }
@@ -917,7 +1240,7 @@ export default function Home() {
         });
       }
 
-      if (pKeys.length === 0 && rKeys.length === 0) {
+      if (pKeys.length === 0 && !applyChars && !applyProt && rKeys.length === 0) {
         appendChat((prev) => [...prev, {
           role: 'assistant',
           content: `문서(${file.name})를 읽었지만 새로 채울 빈 항목이 없었어요. (이미 채워져 있거나 확정된 항목은 건드리지 않아요)`,
@@ -961,12 +1284,11 @@ export default function Home() {
      비어있는 기획 필드만 리서치 데이터로 채운다. 사용자가 확정(confirmed)한 필드는 건드리지 않음. */
   function applyResearchToPlanning() {
     // 매핑 규칙: [기획 필드, 기획 필드 라벨, 리서치에서 가져올 값(우선순위 순)]
-    const mappings: { key: keyof PlanningData; label: string; value: string }[] = [
+    const mappings: { key: StringFieldKey; label: string; value: string }[] = [
       { key: 'title',          label: '제목',          value: research.originalTitle },
       { key: 'genre',          label: '장르',          value: research.overviewGenreStatus },
       { key: 'synopsis',       label: '시놉시스',       value: research.fullPlot || research.overviewPremise },
       { key: 'targetAudience', label: '타깃 시청자',    value: research.audienceProfile },
-      { key: 'keyCharacters',  label: '주요 등장인물',  value: research.mainCharacters },
     ];
     const applied: string[] = [];
     const updates: Partial<PlanningData> = {};
@@ -975,6 +1297,14 @@ export default function Home() {
       if (m.value && empty && planningStatuses[m.key] !== 'confirmed') {
         (updates as Record<string, string>)[m.key] = m.value;
         applied.push(m.label);
+      }
+    }
+    // 주요 등장인물: 리서치의 단일 텍스트를 인물 항목으로 나눠 채운다 (기획이 비어있고 미확정일 때만)
+    if (research.mainCharacters && (planning.characters ?? []).length === 0 && planningStatuses.characters !== 'confirmed') {
+      const chars = normalizeCharacters(research.mainCharacters);
+      if (chars.length > 0) {
+        updates.characters = chars;
+        applied.push('주요 등장인물');
       }
     }
     // 작품 유형은 다른 필드와 달리 "값이 비어있는지"가 아니라 "사용자가 확정했는지"만 본다 —
@@ -1209,16 +1539,16 @@ export default function Home() {
 
         {/* 탭 바 */}
         <div className="flex items-center gap-1 px-6 border-b border-gray-200 bg-white shrink-0">
-          {(['research', 'archive', 'planning'] as ProjectTab[]).map((t) => (
+          {(['research', 'archive', 'planning', 'series'] as ProjectTab[]).map((t) => (
             <button key={t} onClick={() => switchTab(t)}
               className={`px-4 py-2.5 text-xs font-semibold transition-colors border-b-2 -mb-px ${
                 tab === t ? 'text-emerald-600 border-emerald-500' : 'text-gray-500 border-transparent hover:text-gray-700'
               }`}
             >
-              {t === 'planning' ? '기획' : t === 'archive' ? '원작 아카이브' : '리서치'}
+              {t === 'planning' ? '기획' : t === 'archive' ? '원작 아카이브' : t === 'series' ? '시리즈 구성' : '리서치'}
             </button>
           ))}
-          {['시리즈 구성', '시나리오'].map((t) => (
+          {['시나리오'].map((t) => (
             <div key={t} className="flex items-center gap-1 px-4 py-2.5">
               <span className="text-xs text-gray-300 cursor-not-allowed">{t}</span>
               <span className="text-[9px] bg-gray-100 text-gray-400 px-1.5 py-0.5 rounded-full">준비 중</span>
@@ -1226,7 +1556,7 @@ export default function Home() {
           ))}
         </div>
 
-        {/* 콘텐츠 영역: 아카이브 탭은 전체 폭, 그 외는 채팅 + 우측 패널 */}
+        {/* 콘텐츠 영역: 아카이브·시리즈 구성 탭은 전체 폭, 그 외는 채팅 + 우측 패널 */}
         {tab === 'archive' ? (
           <div className="flex flex-1 overflow-hidden">
             <ArchivePanel
@@ -1241,6 +1571,33 @@ export default function Home() {
               messages={archiveMsgs}
               chatLoading={archiveLoading}
               onAsk={sendArchiveQuestion}
+            />
+          </div>
+        ) : tab === 'series' ? (
+          <div className="flex flex-1 overflow-hidden">
+            <SeriesPanel
+              seriesPlan={seriesPlan}
+              planning={planning}
+              hasArchive={hasArchiveData}
+              model={model}
+              onModelChange={setModel}
+              generating={seriesGenerating}
+              note={seriesNote}
+              proposals={seriesProposals}
+              expandingLabel={expandingLabel}
+              progress={seriesProgress}
+              skeletons={seriesSkeletons}
+              arcBusy={arcBusy}
+              episodeFields={episodeFields}
+              onEpisodeFieldsChange={setEpisodeFields}
+              onGenerate={generateSeriesProposals}
+              onChooseProposal={expandProposal}
+              onChooseSkeleton={chooseSkeleton}
+              onRegenerateArc={regenerateArc}
+              onUpdateEpisode={updateEpisode}
+              onRemoveEpisode={removeEpisode}
+              onAddEpisode={addEpisode}
+              onGoArchive={() => setTab('archive')}
             />
           </div>
         ) : (
@@ -1338,8 +1695,12 @@ export default function Home() {
                         const locked = pct >= 100;
                         const warn = pct >= 80;
                         return (
-                          <button key={m.id} onClick={() => { setModel(m.id as ModelId); setModelOpen(false); }}
-                            className={`w-full flex items-center justify-between px-4 py-2.5 text-sm transition-colors ${model === m.id ? 'bg-emerald-50 text-emerald-700 font-semibold' : 'text-gray-700 hover:bg-gray-50'}`}>
+                          <button key={m.id} disabled={locked}
+                            onClick={() => { if (locked) return; setModel(m.id as ModelId); setModelOpen(false); }}
+                            title={locked ? '이번 달 예산을 모두 사용해 선택할 수 없어요' : ''}
+                            className={`w-full flex items-center justify-between px-4 py-2.5 text-sm transition-colors ${
+                              locked ? 'opacity-50 cursor-not-allowed bg-gray-50' : model === m.id ? 'bg-emerald-50 text-emerald-700 font-semibold' : 'text-gray-700 hover:bg-gray-50'
+                            }`}>
                             <span>{m.label}</span>
                             {warn ? (
                               <span className={`text-[10px] font-semibold ${locked ? 'text-red-500' : 'text-amber-600'}`}>
@@ -1417,6 +1778,8 @@ export default function Home() {
                   statuses={planningStatuses}
                   locked={planningLocked}
                   onChange={handlePlanningFieldChange}
+                  onProtagonistChange={handleProtagonistChange}
+                  onCharactersChange={handleCharactersChange}
                   onToggleConfirm={togglePlanningConfirm}
                 />
               ) : (

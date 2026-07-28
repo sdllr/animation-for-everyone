@@ -183,8 +183,8 @@ const DOC_IMPORT_PROMPT = `당신은 애니메이션 기획·리서치 자료를
     "targetAudience": "타깃 시청자",
     "episodeCount": "회차 수 (예: 12부작)",
     "runtime": "러닝타임 (예: 회당 24분)",
-    "protagonist": "주인공 소개",
-    "keyCharacters": "주요 등장인물과 각각의 특징"
+    "protagonist": { "name": "주인공 이름 또는 역할", "description": "스토리상 역할·서사적 위치", "traits": "성격·외형 등 특징" },
+    "characters": [{ "name": "인물 이름 또는 역할", "description": "스토리상 역할·서사적 위치", "traits": "성격·외형 등 특징" }]
   },
   "research": {
     "originalTitle": "원작 제목",

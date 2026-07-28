@@ -1,5 +1,5 @@
 import { createClient } from '@/lib/supabase/server';
-import { PROVIDER_OF_MODEL, PROVIDER_LABEL, MODELS_OF_PROVIDER, billingPeriodStart, type Provider } from '@/lib/budgets';
+import { PROVIDER_OF_MODEL, PROVIDER_LABEL, MODELS_OF_PROVIDER, DEFAULT_BUDGET_USD, billingPeriodStart, type Provider } from '@/lib/budgets';
 import type { ModelId } from '@/lib/models';
 
 export interface BudgetLockResult {
@@ -24,10 +24,10 @@ export async function checkBudgetLock(modelId: ModelId): Promise<BudgetLockResul
       .eq('provider', provider)
       .maybeSingle();
 
-    if (!budgetRow) return null;
-    const budget = Number(budgetRow.budget_usd);
-
-    const periodStart = budgetRow.billing_date ? billingPeriodStart(budgetRow.billing_date) : new Date(0);
+    // budgetRow가 없어도 막지 못하면 클라이언트 드롭다운("예산 소진" 표시)과 서버 차단이 어긋난다.
+    // 클라이언트(useProviderUsage)와 동일하게 기본 예산(DEFAULT_BUDGET_USD)으로 판단한다.
+    const budget = budgetRow ? Number(budgetRow.budget_usd) : DEFAULT_BUDGET_USD[provider];
+    const periodStart = budgetRow?.billing_date ? billingPeriodStart(budgetRow.billing_date) : new Date(0);
 
     const { data: usageRows, error } = await supabase
       .from('usage_logs')

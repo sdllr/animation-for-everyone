@@ -1,6 +1,6 @@
 // 기획·리서치 내용을 TXT/PDF로 내보내는 로직.
 // page.tsx 안에 있던 것을 옮긴 것 — React 상태를 인자로 받는 순수 함수라 컴포넌트와 분리해도 동작이 같다.
-import type { PlanningData, ResearchData, WorkType } from '@/types';
+import type { PlanningData, ResearchData, WorkType, SeriesPlan } from '@/types';
 import type { ExportScope } from '@/app/components/AppHeader';
 import { FIELDS as PLANNING_FIELDS } from '@/app/components/PlanningPanel';
 import { RESEARCH_SECTIONS } from '@/app/components/ResearchPanel';
@@ -29,22 +29,110 @@ export function splitSentences(text: string): string[] {
   return chunks.length > 0 ? chunks : [text];
 }
 
+/** 시리즈 구성안을 내보내기 섹션으로 만든다 (구성이 비어 있으면 빈 배열). */
+function buildSeriesSections(seriesPlan?: SeriesPlan): ExportSection[] {
+  if (!seriesPlan) return [];
+  const episodes = (seriesPlan.episodes ?? []).filter(
+    (e) => e.number || e.title || e.sourceRange || e.summary
+      || e.keyLocations || e.hook || e.adaptationNote || e.productionNote,
+  );
+  const arcs = (seriesPlan.arcs ?? []).filter((a) => a.name || a.episodeRange || a.conflict || a.goal);
+  if (episodes.length === 0 && arcs.length === 0 && !seriesPlan.overview) return [];
+
+  const sections: ExportSection[] = [];
+
+  // 1. 구성 총평 + 적용한 구성 방향의 근거
+  const overviewFields = [
+    seriesPlan.overview && { label: '구성 총평', value: seriesPlan.overview },
+    seriesPlan.appliedLabel && {
+      label: '적용 구성안',
+      value: `${seriesPlan.appliedLabel}안${seriesPlan.appliedTitle ? ` — ${seriesPlan.appliedTitle}` : ''}`,
+    },
+    seriesPlan.runtimeBasis && { label: '이 범위로 끊은 근거', value: seriesPlan.runtimeBasis },
+    seriesPlan.seasonEnding && { label: '시즌 마무리 · 남기는 궁금증', value: seriesPlan.seasonEnding },
+  ].filter(Boolean) as { label: string; value: string }[];
+  if (overviewFields.length > 0) sections.push({ heading: '시리즈 구성 — 총평', fields: overviewFields });
+
+  // 2. 아크 구조
+  if (arcs.length > 0) {
+    sections.push({
+      heading: '시리즈 구성 — 아크 구조',
+      fields: arcs.map((a, i) => ({
+        label: `${a.name || `아크 ${i + 1}`}${a.episodeRange ? ` (${a.episodeRange})` : ''}`,
+        value: [
+          a.conflict && `핵심 갈등: ${a.conflict}`,
+          a.goal && `도달점: ${a.goal}`,
+        ].filter(Boolean).join('\n'),
+      })),
+    });
+  }
+
+  // 3. 화별 구성표
+  if (episodes.length > 0) {
+    sections.push({
+      heading: '시리즈 구성 — 화별 구성표',
+      fields: episodes.map((e, i) => ({
+        label: `${e.number || i + 1}화${e.title ? ` — ${e.title}` : ''}`,
+        value: [
+          e.sourceRange && `원작 사용 범위: ${e.sourceRange}`,
+          e.summary && `핵심 사건: ${e.summary}`,
+          e.keyLocations && `주요 장소: ${e.keyLocations}`,
+          e.hook && `훅·클리프행어: ${e.hook}`,
+          e.adaptationNote && `각색 메모: ${e.adaptationNote}`,
+          e.productionNote && `제작 난이도 메모: ${e.productionNote}`,
+        ].filter(Boolean).join('\n'),
+      })),
+    });
+  }
+
+  // 4~5. 정보 공개 설계 / 리스크 및 보완
+  const closingFields = [
+    seriesPlan.infoReveal && { label: '정보 공개 설계', value: seriesPlan.infoReveal },
+    seriesPlan.risks && { label: '리스크 및 보완', value: seriesPlan.risks },
+  ].filter(Boolean) as { label: string; value: string }[];
+  if (closingFields.length > 0) sections.push({ heading: '시리즈 구성 — 설계 노트', fields: closingFields });
+
+  return sections;
+}
+
 /** 내보낼 범위에 맞춰 섹션 목록을 만든다. */
 export function buildExportSections(
   scope: ExportScope,
   planning: PlanningData,
   research: ResearchData,
+  seriesPlan?: SeriesPlan,
 ): ExportSection[] {
   const sections: ExportSection[] = [];
 
   if (scope === 'planning' || scope === 'all') {
-    sections.push({
-      heading: '기획 정보',
-      fields: PLANNING_FIELDS.filter((f) => planning[f.key]).map((f) => ({
-        label: f.label,
-        value: f.key === 'workType' ? WORK_TYPE_LABELS[planning.workType as WorkType] : planning[f.key],
-      })),
-    });
+    const fields = PLANNING_FIELDS.filter((f) => planning[f.key]).map((f) => ({
+      label: f.label,
+      value: f.key === 'workType' ? WORK_TYPE_LABELS[planning.workType as WorkType] : planning[f.key],
+    }));
+    // 인물 카드(이름/설명/특징)를 한 덩어리 텍스트로 합친다
+    const charText = (c: { name: string; description: string; traits: string }): string => {
+      const parts: string[] = [];
+      if (c.description) parts.push(c.description);
+      if (c.traits) parts.push(`특징: ${c.traits}`);
+      return parts.length ? `${c.name || '(이름 미정)'} — ${parts.join(' / ')}` : (c.name || '');
+    };
+    const prot = planning.protagonist;
+    if (prot && (prot.name || prot.description || prot.traits)) {
+      fields.push({ label: '주인공', value: charText(prot) });
+    }
+    const charLines = (planning.characters ?? [])
+      .filter((c) => c.name || c.description || c.traits)
+      .map(charText);
+    if (charLines.length > 0) {
+      fields.push({ label: '주요 등장인물', value: charLines.join('\n') });
+    }
+    sections.push({ heading: '기획 정보', fields });
+  }
+
+  // 시리즈 구성 — 총평 → 아크 → 화별 구성표 → 정보 공개 설계 → 리스크 순.
+  // 기획 문서와 함께 쓰이기도 하고 구성표만 따로 돌리기도 해서 'planning'·'series' 양쪽 범위에 포함한다.
+  if (scope === 'planning' || scope === 'series' || scope === 'all') {
+    sections.push(...buildSeriesSections(seriesPlan));
   }
 
   if (scope === 'research' || scope === 'all') {
