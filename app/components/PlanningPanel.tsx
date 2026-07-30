@@ -36,8 +36,8 @@ export const FIELDS: FieldConfig[] = [
   { key: 'synopsis',       label: '시놉시스', rows: 3 },
   { key: 'visualStyle',    label: '비주얼 스타일' },
   { key: 'targetAudience', label: '타깃 시청자', rows: 2, placeholder: '예: 15~24세 중심, 판타지 액션을 선호하는 시청자' },
-  { key: 'episodeCount',   label: '회차 수', placeholder: '미정' },
-  { key: 'runtime',        label: '러닝타임', placeholder: '미정' },
+  { key: 'episodeCount',   label: '회차 수', placeholder: '예: 12' },
+  { key: 'runtime',        label: '러닝타임 (1화 기준)', placeholder: '예: 24분' },
 ];
 
 interface Props {

@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import type { ResearchData } from '@/types';
 import { type TokenUsage, EMPTY_USAGE, claudeUsage, openaiUsage, geminiUsage, openaiResponsesUsage } from '@/lib/usage';
 import { checkBudgetLock, budgetLockMessage } from '@/lib/budgetGuard';
+import { quotaExhausted } from '@/lib/chat/engine';
 import { PROVIDER_OF_MODEL } from '@/lib/budgets';
 
 interface AiResult { text: string; usage: TokenUsage; }
@@ -18,7 +19,8 @@ async function withRetry<T>(fn: () => Promise<T>, label: string, retries = 3): P
     } catch (e) {
       lastErr = e;
       const status = (e as { status?: number })?.status;
-      const transient = status === 503 || status === 429;
+      // 크레딧·쿼터 소진은 429로 오지만 기다려도 안 풀린다 — 재시도로 시간만 버린다
+      const transient = (status === 503 || status === 429) && !quotaExhausted(e);
       if (!transient || i === retries - 1) throw e;
       const wait = 1500 * 2 ** i;  // 1.5s → 3s → 6s
       console.warn(`[analyze-source] ${label} ${status} 과부하 — ${wait}ms 후 재시도 (${i + 1}/${retries})`);
@@ -34,8 +36,10 @@ function stripCitations(text: string): string {
   return text.replace(/<\/?cite\b[^>]*>/gi, '');
 }
 
-// 모델 과부하(503/429) 여부 판별 — 사용자에게 안내 메시지를 다르게 주기 위함
+// 모델 과부하(503/429) 여부 판별 — 사용자에게 안내 메시지를 다르게 주기 위함.
+// 크레딧·쿼터 소진(429)은 과부하가 아니므로 제외한다 (안내 문구가 달라야 한다).
 function isOverloadError(e: unknown): boolean {
+  if (quotaExhausted(e)) return false;
   const status = (e as { status?: number })?.status;
   return status === 503 || status === 429;
 }
@@ -656,6 +660,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ extracted, usage: result.usage, usedModel });
   } catch (e) {
     console.error('원작 분석 실패:', e);
+    // 크레딧·쿼터 소진은 기다려도 안 풀리므로 "혼잡"과 구분해서 안내한다
+    if (quotaExhausted(e)) {
+      return NextResponse.json(
+        { error: '이 모델의 API 크레딧·쿼터가 소진됐어요. 다른 모델을 선택하거나 해당 제공사 콘솔에서 결제·쿼터를 확인해주세요.' },
+        { status: 402 },
+      );
+    }
     // 모델 과부하(503/429)는 재시도해도 실패한 경우 — 사용자에게 "잠시 후/다른 모델" 안내
     if (isOverloadError(e)) {
       return NextResponse.json(

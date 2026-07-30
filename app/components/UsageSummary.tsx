@@ -147,8 +147,16 @@ export default function UsageSummary({ userEmail, onClose }: Props) {
             <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-sm">✕</button>
           </div>
         </div>
-        <p className="text-[10px] text-gray-400 mb-4">
-          우리 앱에서 호출한 내역 기준 추정치입니다 (실제 청구액과 소폭 다를 수 있음)
+        {/* 이 숫자는 "제공사 실제 잔액"이 아니다. 손으로 입력한 충전액에서 이 앱이 기록한
+            추정 비용을 뺀 값이라, 앱 밖에서 쓴 호출·결제일 이전 사용분·단가 오차만큼 어긋난다.
+            Gemini·OpenAI는 잔액 조회 API가 없어 실제 값을 가져올 방법이 없으므로, 오해하지
+            않도록 무엇을 근거로 계산한 값인지 명시한다. */}
+        <p className="text-[10px] text-gray-400 mb-1">
+          입력한 충전액에서 <strong>이 앱이 호출한 내역</strong>의 추정 비용을 뺀 값입니다.
+        </p>
+        <p className="text-[10px] text-amber-600 mb-4 leading-relaxed">
+          제공사 콘솔의 실제 잔액과는 다릅니다 — 앱 밖에서 쓴 호출(플레이그라운드·다른 스크립트),
+          결제일 이전 사용분, 토큰 단가 오차가 반영되지 않아요. 실제 잔액은 제공사 콘솔에서 확인해주세요.
         </p>
 
         {error && <p className="text-xs text-red-500">불러오기 실패: {error}</p>}
@@ -156,7 +164,7 @@ export default function UsageSummary({ userEmail, onClose }: Props) {
 
         {rows && (
           <>
-            {/* 프로바이더별 잔액 */}
+            {/* 프로바이더별 예산 소진 현황 (제공사 실제 잔액이 아님 — 위 안내 참고) */}
             <div className="space-y-3 mb-6">
               {PROVIDERS.map((p) => {
                 const used = byProvider[p];
@@ -196,7 +204,7 @@ export default function UsageSummary({ userEmail, onClose }: Props) {
                         </span>
                       ) : (
                         <span className="text-gray-500">
-                          {fmtUsd(used)} / ${total.toFixed(2)} (잔액 {fmtUsd(remaining)})
+                          {fmtUsd(used)} / ${total.toFixed(2)} (예산 잔여 {fmtUsd(remaining)})
                         </span>
                       )}
                     </div>

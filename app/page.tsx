@@ -5,12 +5,13 @@ import type {
   Message, PlanningData, PlanningStatuses,
   ResearchData, ResearchStatuses, ResearchMode, PlatformMetric,
   ProjectTab, Project, UploadedSource, PendingChange,
-  OriginalArchive, ArchiveVolume, ArchiveChapter, CompetitorWork, Character,
+  OriginalArchive, ArchiveVolume, ArchiveChapter, ArchiveUploadRecord, CompetitorWork, Character,
   SeriesPlan, EpisodePlan, SeriesProposal, SeriesSkeleton, EpisodeOptionalField,
 } from '@/types';
 import { defaultPlanningData, defaultResearchData, DEFAULT_EPISODE_FIELDS } from '@/types';
 import { PLANNING_FIRST, RESEARCH_FIRST, ARCHIVE_FIRST, getMockProposals } from '@/lib/mock';
 import { MODELS, type ModelId } from '@/lib/models';
+import { startJob, waitForJob, fetchRunningJobs, jobOutput, type AiJob, type JobKind } from '@/lib/jobs';
 import {
   createProject, duplicateProject, normalizeCharacters, normalizeCharacter,
   normalizeEpisodes, normalizeSeriesPlan, extractSeriesPlanFromText,
@@ -66,6 +67,18 @@ const RESEARCH_LABELS: Partial<Record<keyof ResearchData, string>> = Object.from
   RESEARCH_SECTIONS.flatMap((s) => s.groups.flatMap((g) => g.fields.map((f) => [f.key, f.label]))),
 );
 
+// 마지막으로 보던 프로젝트. 저장해두지 않으면 새로고침할 때마다 목록 첫 프로젝트가 열려,
+// 방금 작업한 내용이 사라진 것처럼 보인다 (실제로는 다른 프로젝트를 보고 있는 것).
+const LAST_PROJECT_KEY = 'afe:lastProjectId';
+
+// 새로고침 후 이어받는 중일 때 보여줄 진행 문구
+const JOB_PROGRESS: Record<JobKind, string> = {
+  'series-proposals': '구성 방향안을 이어받는 중…',
+  'series-skeleton': '아크 구조를 이어받는 중…',
+  'series-arc': '아크 회차를 이어받는 중…',
+  'series-closing': '설계 노트를 이어받는 중…',
+};
+
 // ── 컴포넌트 ───────────────────────────────────────────────────
 export default function Home() {
   // 인증 상태
@@ -76,7 +89,7 @@ export default function Home() {
   const [authLoading, setAuthLoading] = useState(true);
 
   // Supabase에서 프로젝트 로드
-  const { projects, loading: projectsLoading, ready: projectsReady, saveProject, deleteProject, createNewProject, reorderProjects } = useProjects(userId);
+  const { projects, loading: projectsLoading, ready: projectsReady, authExpired, saveProject, deleteProject, createNewProject, reorderProjects } = useProjects(userId);
 
   // 프로바이더별 이번 결제 주기 예산 사용률 (모델 드롭다운 경고 표시용)
   const providerUsagePct = useProviderUsage();
@@ -114,11 +127,16 @@ export default function Home() {
   const [seriesProposals, setSeriesProposals]    = useState<SeriesProposal[]>([]);
   const [expandingLabel, setExpandingLabel]      = useState<string | null>(null);  // 회차 배분 중인 안
   const [seriesProgress, setSeriesProgress]      = useState('');   // 아크별 생성 진행 상황
-  const [seriesSkeletons, setSeriesSkeletons]    = useState<SeriesSkeleton[]>([]);       // 시즌 뼈대 3안
   const [chosenProposal, setChosenProposal]      = useState<SeriesProposal | null>(null); // 고른 구성 방향
+  // 아크 생성이 끝난 뒤 결과를 병합할 때 기준으로 쓰는 "가장 최근에 커밋된" 구성표.
+  // 생성은 몇십 초씩 걸리고 그 사이 사용자가 회차를 고칠 수 있어서, 호출 시점의 closure 값은 낡는다.
+  const seriesPlanRef                            = useRef(seriesPlan);
   const [arcBusy, setArcBusy]                    = useState<number | null>(null);        // 개별 재생성 중인 아크
   // 화별 구성표에 넣을 선택 항목 (원작 사용 범위·핵심 사건은 항상 들어가므로 여기 없음)
   const [episodeFields, setEpisodeFields]        = useState<EpisodeOptionalField[]>(DEFAULT_EPISODE_FIELDS);
+
+  // 렌더 중에 ref를 쓰면 버려진 렌더의 값이 남을 수 있으므로 커밋 후에 맞춘다
+  useEffect(() => { seriesPlanRef.current = seriesPlan; }, [seriesPlan]);
 
   // UI
   const [input, setInput]         = useState('');
@@ -157,6 +175,10 @@ export default function Home() {
   const docInputRef = useRef<HTMLInputElement>(null);  // 입력창 + 버튼용 파일 선택
   const [uploadingDoc, setUploadingDoc] = useState(false);  // 자료 업로드 분석 중
   const [inputDragOver, setInputDragOver] = useState(false);  // 입력창에 파일 드래그 중
+  // 원작 자동 정리 진행 여부. 아카이브 패널 안에 두면 탭을 옮길 때 패널이 언마운트되며
+  // 진행 표시가 사라져, 돌아온 사용자가 같은 파일을 다시 올려 권이 중복 생성된다.
+  const [archiveSplitting, setArchiveSplitting] = useState(false);
+  const [archiveUploads, setArchiveUploads] = useState<ArchiveUploadRecord[]>([]);
 
   // 현재 탭 메시지
   const messages    = tab === 'planning' ? planningMsgs    : researchMsgs;
@@ -188,6 +210,21 @@ export default function Home() {
     checkAuth();
   }, []);
 
+  /* ── 저장된 토큰이 서버에 거부된 경우 ──
+     getSession()은 로컬 저장소만 확인하므로 만료됐거나 PC 시계가 어긋난 채 발급된 토큰
+     ("JWT issued at future")도 로그인된 것처럼 통과한다. 그대로 두면 프로젝트가 0개로
+     보이고 저장도 계속 실패해 작업물이 사라진 것처럼 보이므로, 세션을 비우고 다시 로그인시킨다. */
+  useEffect(() => {
+    if (!authExpired) return;
+    (async () => {
+      try { await supabase.auth.signOut(); } catch { /* 이미 무효한 세션이면 실패해도 무방 */ }
+      setUserId(null);
+      setUserEmail(null);
+      setShowAuth(true);
+      alert('로그인 세션이 만료되어 다시 로그인이 필요해요. (기존 프로젝트는 그대로 있습니다)');
+    })();
+  }, [authExpired]);
+
   /* ── 프로젝트 로드 후 첫 번째 선택 ──
      프로젝트가 하나도 없으면(첫 로그인 등) 자동 생성 —
      currentId가 비어 있으면 자동저장이 조용히 무시되고 수동 저장도 실패하기 때문.
@@ -196,7 +233,11 @@ export default function Home() {
   useEffect(() => {
     if (!userId || !projectsReady) return;
     if (projects.length > 0) {
-      if (!currentId) applyProject(projects[0]);
+      if (!currentId) {
+        // 마지막에 보던 프로젝트를 다시 연다. 그 프로젝트가 지워졌거나 다른 계정이면 첫 프로젝트로.
+        const lastId = typeof window !== 'undefined' ? localStorage.getItem(LAST_PROJECT_KEY) : null;
+        applyProject(projects.find((p) => p.id === lastId) ?? projects[0]);
+      }
     } else if (!currentId && !firstProjectCreated.current) {
       firstProjectCreated.current = true;
       const fresh = createProject();
@@ -210,6 +251,17 @@ export default function Home() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects, projectsReady, userId]);
+
+  /* ── 새로고침하면 사라지는 작업만 경고 ──
+     시리즈 구성은 서버에 맡겨 두므로(ai_jobs) 새로고침해도 이어받는다 — 경고할 필요가 없다.
+     아직 브라우저가 직접 기다리는 채팅·원작 정리·문서 업로드만 떠나기 전에 묻는다. */
+  const aiBusy = loading || archiveLoading || archiveSplitting || uploadingDoc;
+  useEffect(() => {
+    if (!aiBusy) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [aiBusy]);
 
   useEffect(() => {
     const h = (e: MouseEvent) => {
@@ -237,8 +289,10 @@ export default function Home() {
     return () => {
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     };
+    // seriesProposals도 지켜본다 — 안을 고르지 않고 새로고침해도 비교표가 남아야 한다
+    // (seriesPlan만 보면 방향안을 받은 직후엔 저장이 안 걸린다)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, planningMsgs, planning, planningStatuses, researchMsgs, research, researchStatuses, researchMode, uploadedSources, pendingChanges, archive, archiveMsgs, seriesPlan]);
+  }, [title, planningMsgs, planning, planningStatuses, researchMsgs, research, researchStatuses, researchMode, uploadedSources, pendingChanges, archive, archiveMsgs, seriesPlan, seriesProposals]);
 
   /* ── 예산 소진 모델 자동 회피 ──
      선택된 모델의 프로바이더 예산이 소진되면(서버도 차단하지만) 예산이 남은 모델로 자동 전환해
@@ -264,6 +318,7 @@ export default function Home() {
 
   function applyProject(p: Project) {
     setCurrentId(p.id);
+    if (typeof window !== 'undefined') localStorage.setItem(LAST_PROJECT_KEY, p.id);
     setTitle(p.title);
     setTab(p.selectedTab);
     setPlanningMsgs([...p.planningMessages]);
@@ -289,8 +344,8 @@ export default function Home() {
     setSeriesPlan(loadedSeries);
     setEpisodeFields(loadedSeries.fields ?? DEFAULT_EPISODE_FIELDS);
     setSeriesNote('');
-    setSeriesProposals([]);
-    setSeriesSkeletons([]);
+    // 저장해 둔 A~C 비교표를 되살린다 (고른 뒤에도, 새로고침 뒤에도 남아 있어야 한다)
+    setSeriesProposals(loadedSeries.proposals ?? []);
     setChosenProposal(loadedSeries.appliedProposal ?? null);
     setSaved(true);
   }
@@ -343,7 +398,12 @@ export default function Home() {
       pendingChanges: [...pendingChanges],
       archive: { volumes: archive.volumes.map((v) => ({ ...v, chapters: [...v.chapters] })) },
       archiveMessages: archiveMsgs,
-      seriesPlan: { ...seriesPlan, episodes: seriesPlan.episodes.map((e) => ({ ...e })) },
+      // 받아본 A~C 방향안도 함께 저장한다 — 안 넣으면 새로고침 뒤 비교표가 사라진다
+      seriesPlan: {
+        ...seriesPlan,
+        episodes: seriesPlan.episodes.map((e) => ({ ...e })),
+        proposals: seriesProposals.length > 0 ? seriesProposals.map((p) => ({ ...p })) : undefined,
+      },
     };
     try {
       await saveProject(updated);
@@ -860,26 +920,29 @@ export default function Home() {
     setSaved(false);
   }
 
-  // 시리즈 구성 요청 공통 처리 — 아카이브·기획·리서치를 근거로 넘기고 응답 텍스트를 돌려준다
+  // 시리즈 구성 요청 공통 처리 — 아카이브·기획·리서치를 근거로 넘기고 응답 텍스트를 돌려준다.
+  // 브라우저가 응답을 붙들면 새로고침 시 요청이 취소돼 작업이 날아가므로, 서버에 작업을 맡기고
+  // 결과만 확인한다. 새로고침해도 서버는 계속 수행하고 결과가 DB에 남는다.
+  // 사용량은 서버(app/api/jobs)가 kind를 feature로 삼아 직접 기록한다 — 여기서 또 기록하면
+  // 이중 집계가 되고, 브라우저가 결과를 못 받은 작업은 아예 누락된다.
   async function askSeries(
     body: Record<string, unknown>,
-    usageLabel: string,
+    kind: JobKind,
+    meta?: Record<string, unknown>,
   ): Promise<{ rawText: string; extracted: Record<string, unknown> }> {
-    const res = await fetch('/api/chat', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const jobId = await startJob({
+      kind,
+      projectId: currentId || null,
+      meta,
+      request: {
         model, context: 'series',
         planningData: planning, researchData: research, archiveData: archive,
         ...body,
-      }),
+      },
     });
-    const data = await res.json();
-    if (data.error) throw new Error(data.error);
-    recordUsage(usageLabel, data.usage);
-    return {
-      rawText: typeof data.text === 'string' ? data.text : '',
-      extracted: (data.extracted ?? {}) as Record<string, unknown>,
-    };
+    const job = await waitForJob(jobId);
+    if (job.status === 'error') throw new Error(job.error || '작업이 실패했어요.');
+    return jobOutput(job);
   }
 
   // 1단계 — 성격이 다른 A/B/C 구성 방향안을 받는다 (회차 배분은 아직 하지 않음)
@@ -889,13 +952,21 @@ export default function Home() {
       alert('원작 아카이브를 먼저 정리해주세요. 정리된 권/화 요약을 근거로 구성 방향을 잡아요.');
       return;
     }
+    // 분량 환산이 구성 방향의 근거이므로, 목표 회차 수·러닝타임 없이는 진행하지 않는다
+    // (이 탭 상단에서 바로 채울 수 있으므로 다른 탭으로 보내지 않는다)
+    if (!/\d/.test(planning.episodeCount ?? '') || !/\d/.test(planning.runtime ?? '')) {
+      alert('위 목표 분량에서 회차 수와 러닝타임을 먼저 채워주세요. 이 두 값이 있어야 원작 분량이 목표 러닝타임에 들어가는지 계산할 수 있어요.');
+      return;
+    }
     setSeriesGenerating(true);
     setSeriesNote('');
     setSeriesProposals([]);
+    // 이전에 고른 방향은 새 3안과 짝이 맞지 않는다 — 남겨두면 엉뚱한 방향 기준으로 회차가 만들어진다
+    setChosenProposal(null);
     try {
       const askMsg: Message[] = [{
         role: 'user',
-        content: '정리된 원작 권/화 요약과 목표 분량(러닝타임)을 근거로, 성격이 다른 구성 방향안 3개를 제안해줘. 각 안이 원작 어디까지 커버하는지와 시즌을 어떻게 끝낼지 함께 알려줘.',
+        content: '정리된 원작 권/화 요약과 목표 분량(러닝타임)을 근거로, 이 원작에서 실제로 갈릴 만한 지점을 찾아 서로 배타적인 구성 방향안 3개를 제안해줘. 어느 안이 낫다고 정하지 말고, 각 안이 원작 어디까지 커버하는지와 시즌을 어떻게 끝낼지를 비교할 수 있게 알려줘.',
       }];
       const { rawText, extracted } = await askSeries(
         { messages: askMsg, seriesStage: 'proposals' }, 'series-proposals',
@@ -906,8 +977,10 @@ export default function Home() {
       // 노트에는 사람이 읽을 설명만 — JSON/코드블록은 제거해 필드명이 그대로 노출되지 않게
       const note = stripJsonBlocks(rawText);
       setSeriesProposals(ps);
+      // 파싱에 실패했을 때 원문을 그대로 보여주면, 잘린 JSON 조각이나 모델이 흘린 지시문이
+      // 안내문 자리에 그대로 노출된다. 실패는 실패라고만 알리고 다시 시도하게 한다.
       setSeriesNote(ps.length === 0
-        ? (note || '구성 방향안을 만들지 못했어요. 원작 아카이브가 충분히 정리되어 있는지 확인해주세요.')
+        ? '구성 방향안을 만들지 못했어요. 응답이 중간에 끊겼을 수 있으니 다시 시도하거나 다른 모델을 선택해주세요.'
         : note);
     } catch (e: any) {
       alert(e?.message || '구성안 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
@@ -917,38 +990,52 @@ export default function Home() {
     }
   }
 
-  // 2단계 — 고른 방향의 시즌 뼈대(아크 구조)를 3안으로 받는다. 회차는 아직 만들지 않는다.
+  // 2단계 — 고른 방향을 아크 구조로 옮겨 바로 화면에 보여준다.
+  // 회차는 여기서 만들지 않는다. 구조를 먼저 확인하고 "회차 채우기"를 눌러 채우게 한다
+  // (아크마다 AI 호출이 한 번씩 들어가므로, 구조가 마음에 든 뒤에 돌리는 편이 낫다).
   async function expandProposal(proposal: SeriesProposal) {
     if (expandingLabel) return;
     setExpandingLabel(proposal.label);
-    setSeriesProgress('시즌 뼈대 3안을 만드는 중…');
-    setSeriesSkeletons([]);
+    setSeriesProgress('아크 구조를 짜는 중…');
     try {
       const res = await askSeries({
         messages: [{
           role: 'user',
-          content: `${proposal.label}안(${proposal.title})으로 갈게. 이 방향 안에서 아크를 끊는 방식이 서로 다른 뼈대 3안을 제안해줘.`,
+          content: `${proposal.label}안(${proposal.title})으로 갈게. 이 방향에 맞는 아크 구조를 짜줘.`,
         }],
         seriesStage: 'skeleton', chosenProposal: proposal,
-      }, 'series-skeleton');
+      }, 'series-skeleton', { proposal });
 
       let ss = normalizeSkeletons((res.extracted as { skeletons?: unknown }).skeletons);
       if (ss.length === 0 && res.rawText) ss = extractSkeletonsFromText(res.rawText);
-      const note = stripJsonBlocks(res.rawText);
       if (ss.length === 0) {
-        setSeriesNote(note || '뼈대안을 만들지 못했어요. 다시 시도해보세요.');
+        setSeriesNote('아크 구조를 만들지 못했어요. 응답이 중간에 끊겼을 수 있으니 다시 시도하거나 다른 모델을 선택해주세요.');
         return;
       }
-      setSeriesSkeletons(ss);
-      setChosenProposal(proposal);
-      setSeriesNote(note);
+      applySkeleton(ss[0], proposal);
+      setSeriesNote(stripJsonBlocks(res.rawText));
     } catch (e: any) {
-      alert(e?.message || '뼈대 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
+      alert(e?.message || '아크 구조 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
     } finally {
       setExpandingLabel(null);
       setSeriesProgress('');
       setSaved(false);
     }
+  }
+
+  // 받은 뼈대를 구성표의 아크 골격으로 앉힌다 (회차는 비어 있는 상태).
+  // 새로고침 복구 경로도 같은 함수를 쓰도록 분리해 둔다.
+  function applySkeleton(skeleton: SeriesSkeleton, proposal: SeriesProposal) {
+    setChosenProposal(proposal);
+    setSeriesPlan({
+      episodes: [], arcs: skeleton.arcs, overview: skeleton.overview,
+      fields: episodeFields,
+      appliedProposal: proposal,
+      appliedLabel: proposal.label,
+      appliedTitle: `${proposal.title} · ${skeleton.title}`,
+      runtimeBasis: proposal.runtimeBasis,
+      seasonEnding: proposal.seasonEnding,
+    });
   }
 
   // 아크 하나의 회차만 만든다 (최초 생성과 개별 재생성이 같은 경로를 쓴다).
@@ -973,7 +1060,7 @@ export default function Home() {
       }],
       seriesStage: 'arc', chosenProposal: proposal, episodeFields,
       allArcs: arcs, targetArc: arc, seriesOverview: plan.overview ?? '', assignedRanges,
-    }, 'series-arc');
+    }, 'series-arc', { arcIndex, proposal });
 
     let eps = normalizeEpisodes((res.extracted as { episodes?: unknown }).episodes);
     if (eps.length === 0 && res.rawText) eps = extractSeriesPlanFromText(res.rawText).episodes;
@@ -981,69 +1068,117 @@ export default function Home() {
     return eps.map((e) => ({ ...e, arcIndex }));
   }
 
-  // 3~4단계 — 고른 뼈대의 아크를 순서대로 채우고, 끝나면 설계 노트를 붙인다.
-  async function chooseSkeleton(skeleton: SeriesSkeleton) {
-    if (expandingLabel || !chosenProposal) return;
-    const proposal = chosenProposal;
-    setExpandingLabel(skeleton.label);
+  // 4단계 — 모든 아크가 채워지면 정보 공개 설계·리스크를 붙인다.
+  // 개별 "회차 만들기"로 아크를 하나씩 채우는 게 유일한 경로이므로, 마지막 아크가 채워진
+  // 시점에 regenerateArc가 이어서 호출한다.
+  async function generateClosingNotes(plan: SeriesPlan, proposal: SeriesProposal) {
+    setSeriesProgress('정보 공개 설계와 리스크를 정리하는 중…');
     try {
-      const arcs = skeleton.arcs;
-      let plan: SeriesPlan = {
-        episodes: [], arcs, overview: skeleton.overview,
-        fields: episodeFields,
-        appliedProposal: proposal,
-        appliedLabel: proposal.label,
-        appliedTitle: `${proposal.title} · ${skeleton.title}`,
-        runtimeBasis: proposal.runtimeBasis,
-        seasonEnding: proposal.seasonEnding,
-      };
-      setSeriesPlan(plan);
-      setSeriesSkeletons([]);   // 뼈대를 고른 뒤엔 카드를 치우고 구성표를 보여준다
-
-      const failed: string[] = [];
-      for (let i = 0; i < arcs.length; i++) {
-        setSeriesProgress(`아크 ${i + 1}/${arcs.length} — ${arcs[i].name || '이름 없음'} 배분 중…`);
-        const eps = await generateArcEpisodes(i, plan, proposal);
-        if (eps.length === 0) { failed.push(arcs[i].name || `아크 ${i + 1}`); continue; }
-        plan = { ...plan, episodes: [...plan.episodes, ...eps] };
-        setSeriesPlan(plan);   // 아크가 채워지는 과정을 바로 보여준다
-      }
-
-      if (plan.episodes.length === 0) {
-        setSeriesNote('회차를 만들지 못했어요. 다른 뼈대를 고르거나 다시 시도해보세요.');
-        return;
-      }
-
-      setSeriesProgress('정보 공개 설계와 리스크를 정리하는 중…');
       const episodeTable = plan.episodes
         .map((e) => `${e.number}화 ${e.title} — ${e.sourceRange} / ${e.summary}`)
         .join('\n');
-      try {
-        const closingRes = await askSeries({
-          messages: [{ role: 'user', content: '이 구성표를 보고 정보 공개 설계와 리스크를 정리해줘.' }],
-          seriesStage: 'closing', chosenProposal: proposal, episodeTable,
-        }, 'series-closing');
-        const closing = normalizeSeriesPlan(closingRes.extracted);
-        plan = { ...plan, infoReveal: closing.infoReveal, risks: closing.risks };
-        setSeriesPlan(plan);
-      } catch { /* 설계 노트는 없어도 구성표는 쓸 수 있으므로 실패해도 진행 */ }
-
-      setSeriesNote(failed.length > 0
-        ? `${failed.join(', ')} 아크는 만들지 못했어요. 해당 아크의 "회차 만들기"를 눌러 다시 시도해주세요.`
-        : '');
-    } catch (e: any) {
-      alert(e?.message || '회차 배분 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
-    } finally {
-      setExpandingLabel(null);
+      const closingRes = await askSeries({
+        messages: [{ role: 'user', content: '이 구성표를 보고 정보 공개 설계와 리스크를 정리해줘.' }],
+        seriesStage: 'closing', chosenProposal: proposal, episodeTable,
+      }, 'series-closing');
+      const closing = normalizeSeriesPlan(closingRes.extracted);
+      setSeriesPlan((prev) => ({ ...prev, infoReveal: closing.infoReveal, risks: closing.risks }));
+    } catch { /* 설계 노트는 없어도 구성표는 쓸 수 있으므로 실패해도 조용히 넘어간다 */ }
+    finally {
       setSeriesProgress('');
-      setSaved(false);
     }
   }
+
+  /* ── 새로고침 복구 ──
+     서버에 맡긴 작업은 브라우저가 떠나도 계속 돈다. 돌아왔을 때 아직 돌고 있는 작업을 찾아
+     결과를 이어받는다. 완료된 결과를 화면 상태로 옮기는 곳이 여기 한 군데뿐이어야
+     "새로고침하면 종류에 따라 어떤 건 복구되고 어떤 건 안 된다"는 일이 생기지 않는다. */
+  function applySeriesJobResult(job: AiJob) {
+    const { rawText, extracted } = jobOutput(job);
+    const note = stripJsonBlocks(rawText);
+
+    if (job.kind === 'series-proposals') {
+      let ps = normalizeSeriesProposals((extracted as { proposals?: unknown }).proposals);
+      if (ps.length === 0 && rawText) ps = extractProposalsFromText(rawText);
+      setSeriesProposals(ps);
+      setSeriesNote(ps.length === 0 ? '구성 방향안을 만들지 못했어요. 다시 시도해주세요.' : note);
+      return;
+    }
+    if (job.kind === 'series-skeleton') {
+      let ss = normalizeSkeletons((extracted as { skeletons?: unknown }).skeletons);
+      if (ss.length === 0 && rawText) ss = extractSkeletonsFromText(rawText);
+      // 어떤 방향안으로 만든 구조인지는 작업에 함께 저장해 뒀다 (새로고침하면 메모리에 없으므로)
+      const proposal = (job.meta as { proposal?: SeriesProposal }).proposal;
+      if (ss.length === 0 || !proposal) {
+        setSeriesNote('아크 구조를 만들지 못했어요. 다시 시도해주세요.');
+        return;
+      }
+      applySkeleton(ss[0], proposal);
+      setSeriesNote(note);
+      return;
+    }
+    if (job.kind === 'series-arc') {
+      const arcIndex = Number((job.meta as { arcIndex?: number }).arcIndex ?? -1);
+      if (arcIndex < 0) return;
+      let eps = normalizeEpisodes((extracted as { episodes?: unknown }).episodes);
+      if (eps.length === 0 && rawText) eps = extractSeriesPlanFromText(rawText).episodes;
+      if (eps.length === 0) return;
+      const withIndex = eps.map((e) => ({ ...e, arcIndex }));
+      setSeriesPlan((prev) => {
+        const others = prev.episodes.filter((e) => e.arcIndex !== arcIndex);
+        return {
+          ...prev,
+          episodes: [...others, ...withIndex].sort((a, b) => (a.arcIndex ?? 999) - (b.arcIndex ?? 999)),
+        };
+      });
+      return;
+    }
+    // series-closing
+    const closing = normalizeSeriesPlan(extracted);
+    setSeriesPlan((prev) => ({ ...prev, infoReveal: closing.infoReveal, risks: closing.risks }));
+  }
+
+  useEffect(() => {
+    if (!userId || !currentId) return;
+    let cancelled = false;
+    (async () => {
+      const running = await fetchRunningJobs(currentId);
+      if (cancelled || running.length === 0) return;
+      setSeriesNote('새로고침 전에 시작한 작업이 아직 진행 중이에요. 결과를 이어받는 중…');
+      for (const job of running) {
+        if (cancelled) return;
+        // 진행 중임을 화면에도 반영해, 사용자가 같은 작업을 또 누르지 않게 한다
+        if (job.kind === 'series-proposals') setSeriesGenerating(true);
+        else if (job.kind === 'series-arc') setArcBusy(Number((job.meta as { arcIndex?: number }).arcIndex ?? 0));
+        else setExpandingLabel('복구');
+        setSeriesProgress(JOB_PROGRESS[job.kind]);
+        try {
+          const done = await waitForJob(job.id);
+          if (cancelled) return;
+          if (done.status === 'error') setSeriesNote(done.error || '이어받던 작업이 실패했어요. 다시 시도해주세요.');
+          else applySeriesJobResult(done);
+        } finally {
+          if (!cancelled) {
+            setSeriesGenerating(false); setArcBusy(null); setExpandingLabel(null); setSeriesProgress('');
+          }
+        }
+      }
+      if (!cancelled) setSaved(false);
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, currentId]);
 
   // 아크 하나만 다시 만든다 (비어 있는 아크 채우기 / 마음에 안 드는 아크 재생성).
   async function regenerateArc(arcIndex: number) {
     const proposal = seriesPlan.appliedProposal ?? chosenProposal;
-    if (arcBusy !== null || !proposal) return;
+    if (arcBusy !== null) return;
+    // 예전에 저장한 프로젝트엔 고른 방향이 안 남아 있을 수 있다. 조용히 무시하면
+    // 버튼을 눌러도 아무 일이 없어 보이므로 무엇을 해야 하는지 알린다.
+    if (!proposal) {
+      alert('이 구성을 어떤 방향안으로 만들었는지 정보가 없어요. 위에서 "구성안 다시 받기"로 방향을 먼저 골라주세요.');
+      return;
+    }
     const arc = (seriesPlan.arcs ?? [])[arcIndex];
     setArcBusy(arcIndex);
     setSeriesProgress(`${arc?.name || `아크 ${arcIndex + 1}`} 회차를 만드는 중…`);
@@ -1053,14 +1188,24 @@ export default function Home() {
         alert('이 아크의 회차를 만들지 못했어요. 잠시 후 다시 시도해주세요.');
         return;
       }
-      // 이 아크의 기존 회차만 걷어내고 새로 만든 것으로 갈아끼운다 (다른 아크는 그대로)
-      setSeriesPlan((prev) => {
-        const others = prev.episodes.filter((e) => e.arcIndex !== arcIndex);
-        const merged = [...others, ...eps].sort(
-          (a, b) => (a.arcIndex ?? 999) - (b.arcIndex ?? 999),
-        );
-        return { ...prev, episodes: merged };
-      });
+      // 이 아크의 기존 회차만 걷어내고 새로 만든 것으로 갈아끼운다 (다른 아크는 그대로).
+      // setSeriesPlan에 넘긴 업데이터는 React가 렌더 단계에서 부르므로 이 자리에서 실행됐다고
+      // 볼 수 없다 — 예전엔 업데이터 안에서 결과를 변수에 담아 바로 아래에서 읽었고, 아크가
+      // 여러 개인 구성에서 그 변수가 null인 채로 닿아 터졌다.
+      // 병합 기준은 ref에 담아 둔 최신 구성표다 (생성 중에도 회차를 직접 고칠 수 있어서
+      // 호출 시점의 closure 값을 쓰면 그 편집이 날아간다).
+      const base = seriesPlanRef.current;
+      const updatedPlan: SeriesPlan = {
+        ...base,
+        episodes: [...base.episodes.filter((e) => e.arcIndex !== arcIndex), ...eps]
+          .sort((a, b) => (a.arcIndex ?? 999) - (b.arcIndex ?? 999)),
+      };
+      setSeriesPlan(updatedPlan);
+      // 이 아크로 마지막 빈 자리가 채워졌으면 설계 노트를 이어서 만든다
+      const stillEmpty = (base.arcs ?? []).some(
+        (_, i) => i !== arcIndex && !updatedPlan.episodes.some((e) => e.arcIndex === i),
+      );
+      if (!stillEmpty) await generateClosingNotes(updatedPlan, proposal);
     } catch (e: any) {
       alert(e?.message || '회차 생성 중 오류가 발생했습니다.');
     } finally {
@@ -1105,7 +1250,23 @@ export default function Home() {
 
   // 한 권 분량 원문(파일 또는 붙여넣기)을 AI로 화 단위 분할 → 새 권으로 아카이브에 추가.
   // 권 번호는 올린 순서대로 자동 지정. 같은 원문으로 비어 있는 리서치 필드(줄거리·캐릭터 등)도 함께 채운다.
+  // 진행 상태와 업로드 기록은 페이지가 소유한다 — 탭을 옮겨도 유지되도록.
   async function autoSplitVolume(opts: { file?: File; text?: string }): Promise<boolean> {
+    if (archiveSplitting) return false;  // 진행 중 재요청 — 같은 원문이 권으로 두 번 추가되는 것 방지
+    setArchiveSplitting(true);
+    const recordId = crypto.randomUUID();
+    setArchiveUploads((u) => [...u, { id: recordId, name: opts.file?.name ?? '붙여넣은 텍스트', status: 'uploading' }]);
+    let ok = false;
+    try {
+      ok = await runAutoSplit(opts);
+      return ok;
+    } finally {
+      setArchiveSplitting(false);
+      setArchiveUploads((u) => u.map((r) => (r.id === recordId ? { ...r, status: ok ? 'done' : 'error' } : r)));
+    }
+  }
+
+  async function runAutoSplit(opts: { file?: File; text?: string }): Promise<boolean> {
     try {
       const body: { model: ModelId; mode: 'archive-split'; text?: string; pdfBase64?: string } = { model, mode: 'archive-split' };
       if (opts.file) {
@@ -1546,6 +1707,10 @@ export default function Home() {
               }`}
             >
               {t === 'planning' ? '기획' : t === 'archive' ? '원작 아카이브' : t === 'series' ? '시리즈 구성' : '리서치'}
+              {/* 다른 탭에 있어도 원문 정리가 돌고 있다는 걸 알 수 있게 */}
+              {t === 'archive' && archiveSplitting && (
+                <span title="원문 자동 정리 중" className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-amber-500 align-middle animate-pulse" />
+              )}
             </button>
           ))}
           {['시나리오'].map((t) => (
@@ -1568,6 +1733,9 @@ export default function Home() {
               onUpdateChapter={updateArchiveChapter}
               onRemoveChapter={removeArchiveChapter}
               onAutoSplit={autoSplitVolume}
+              splitting={archiveSplitting}
+              uploads={archiveUploads}
+              onClearUploads={() => setArchiveUploads((u) => u.filter((r) => r.status === 'uploading'))}
               messages={archiveMsgs}
               chatLoading={archiveLoading}
               onAsk={sendArchiveQuestion}
@@ -1586,18 +1754,17 @@ export default function Home() {
               proposals={seriesProposals}
               expandingLabel={expandingLabel}
               progress={seriesProgress}
-              skeletons={seriesSkeletons}
               arcBusy={arcBusy}
               episodeFields={episodeFields}
               onEpisodeFieldsChange={setEpisodeFields}
               onGenerate={generateSeriesProposals}
               onChooseProposal={expandProposal}
-              onChooseSkeleton={chooseSkeleton}
               onRegenerateArc={regenerateArc}
               onUpdateEpisode={updateEpisode}
               onRemoveEpisode={removeEpisode}
               onAddEpisode={addEpisode}
               onGoArchive={() => setTab('archive')}
+              onPlanningChange={handlePlanningFieldChange}
             />
           </div>
         ) : (

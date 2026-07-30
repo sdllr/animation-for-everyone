@@ -100,6 +100,46 @@ create policy "insert own usage logs"
   on public.usage_logs for insert
   with check (auth.uid() = user_id);
 
+-- ── AI 작업 기록 (새로고침해도 진행 중인 생성이 살아남도록) ──────
+-- 브라우저가 응답을 붙들고 기다리면 새로고침 시 요청이 취소돼 작업이 사라진다.
+-- 서버가 여기에 작업을 기록하고 뒤에서 실행하면, 브라우저는 id로 결과만 확인하면 된다.
+create table if not exists public.ai_jobs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  project_id uuid references public.projects(id) on delete cascade,
+  kind text not null,                        -- 'series-proposals' | 'series-skeleton' | 'series-arc' | 'series-closing'
+  status text not null default 'running',    -- 'running' | 'done' | 'error'
+  request jsonb not null default '{}'::jsonb, -- 실행에 필요한 입력 (재시도에도 사용)
+  result jsonb,                              -- 완료 시 AI 응답
+  error text,                                -- 실패 사유 (사용자에게 보여줄 문장)
+  meta jsonb not null default '{}'::jsonb,   -- 화면 복구용 부가정보 (예: arcIndex, 안 라벨)
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- 새로고침 후 "이 프로젝트에서 아직 돌고 있는 작업" 조회용
+create index if not exists ai_jobs_project_status_idx on public.ai_jobs(project_id, status);
+
+alter table public.ai_jobs enable row level security;
+
+create policy "select own ai jobs"
+  on public.ai_jobs for select
+  using (auth.uid() = user_id);
+
+create policy "insert own ai jobs"
+  on public.ai_jobs for insert
+  with check (auth.uid() = user_id);
+
+-- 서버가 결과를 적을 때도 사용자의 토큰으로 쓰므로 update 정책이 필요하다
+create policy "update own ai jobs"
+  on public.ai_jobs for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create policy "delete own ai jobs"
+  on public.ai_jobs for delete
+  using (auth.uid() = user_id);
+
 -- ── 프로바이더별 충전 예산 (운영자만 수정) ──────────────────────
 -- 팀원 모두가 잔액을 조회하되, 충전액 수정은 운영자 계정만 가능.
 create table if not exists public.provider_budgets (

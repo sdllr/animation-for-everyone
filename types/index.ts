@@ -179,6 +179,14 @@ export interface OriginalArchive {
 
 export const defaultArchive: OriginalArchive = { volumes: [] };
 
+// 원문 업로드 진행 기록. 탭을 옮기면 아카이브 패널이 언마운트되므로 페이지가 소유한다
+// (패널 안에 두면 돌아왔을 때 진행 중이던 업로드가 사라진 것처럼 보인다).
+export interface ArchiveUploadRecord {
+  id: string;
+  name: string;
+  status: 'uploading' | 'done' | 'error';
+}
+
 // ── 시리즈 구성 (원작 사용 범위 → 회차 배분) ─────────────────────
 // 목표 분량(회차 수·러닝타임)에 맞춰 원작의 어느 범위를 몇 화에 쓸지 배분한 구성안.
 // 화별 구성표 한 행. 화·부제·원작 사용 범위·핵심 사건은 항상 채우고,
@@ -210,7 +218,10 @@ export const EPISODE_OPTIONAL_FIELDS: { key: EpisodeOptionalField; label: string
 export const DEFAULT_EPISODE_FIELDS: EpisodeOptionalField[] = EPISODE_OPTIONAL_FIELDS.map((f) => f.key);
 
 // 분량 적합도 — 목표 러닝타임에 원작 범위가 들어가는지에 대한 판정
-export type FitVerdict = '여유' | '적정' | '과밀';
+// 분량 적합도. '여유'와 '부족'을 나눠 둔다 — 원작이 조금 남아 오리지널로 늘리면 되는 상태와,
+// 정리된 원작으로는 목표 회차를 아예 못 채우는 상태는 다음 행동이 완전히 다르다
+// (전자는 구성으로 해결, 후자는 아카이브를 더 채우거나 목표 회차 수를 줄여야 함).
+export type FitVerdict = '여유' | '적정' | '과밀' | '부족';
 
 // A/B/C 구성 방향안 — 회차를 펼치기 전에 커버 범위·환산 근거·시즌 마무리를 먼저 비교한다.
 export interface SeriesProposal {
@@ -249,6 +260,9 @@ export interface SeriesPlan {
   episodes: EpisodePlan[];
   fields?: EpisodeOptionalField[]; // 이 구성표에 넣기로 고른 선택 항목
   arcs?: SeriesArc[];   // 아크 구조
+  // 받아본 A~C 방향안 전체. 하나를 고른 뒤에도, 새로고침한 뒤에도 비교표가 남아 있어야
+  // "왜 이 안을 골랐는지"를 다시 볼 수 있으므로 프로젝트에 함께 저장한다.
+  proposals?: SeriesProposal[];
   // 적용한 구성 방향 전체 — 아크를 개별로 다시 만들 때 프롬프트에 그대로 필요하다
   appliedProposal?: SeriesProposal;
   overview?: string;    // 구성 총평 — 로그라인·핵심 감정선·시즌 목표

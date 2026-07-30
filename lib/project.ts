@@ -61,16 +61,19 @@ export function normalizeArcs(input: unknown): SeriesArc[] {
 
 export function normalizeSeriesPlan(input: unknown): SeriesPlan {
   const o = (input ?? {}) as Partial<SeriesPlan> & {
-    episodes?: unknown; arcs?: unknown; fields?: unknown; appliedProposal?: unknown;
+    episodes?: unknown; arcs?: unknown; fields?: unknown; appliedProposal?: unknown; proposals?: unknown;
   };
   const episodes = normalizeEpisodes(o.episodes ?? input);
   const arcs = normalizeArcs(o.arcs);
-  const proposals = normalizeSeriesProposals(o.appliedProposal ? [o.appliedProposal] : []);
+  const applied = normalizeSeriesProposals(o.appliedProposal ? [o.appliedProposal] : []);
+  // 비교표로 다시 그릴 A~C 목록. id를 그대로 살려야 "고른 안" 표시가 라벨이 아니라 id로 맞는다.
+  const proposals = normalizeSeriesProposals(o.proposals);
   return {
     episodes,
     fields: normalizeEpisodeFields(o.fields),
     arcs: arcs.length > 0 ? arcs : undefined,
-    appliedProposal: proposals[0],
+    proposals: proposals.length > 0 ? proposals : undefined,
+    appliedProposal: applied[0],
     overview: (o.overview ?? '').trim() || undefined,
     infoReveal: (o.infoReveal ?? '').trim() || undefined,
     risks: (o.risks ?? '').trim() || undefined,
@@ -118,7 +121,7 @@ export function extractSkeletonsFromText(text: string): SeriesSkeleton[] {
   return [];
 }
 
-const FIT_VERDICTS: FitVerdict[] = ['여유', '적정', '과밀'];
+const FIT_VERDICTS: FitVerdict[] = ['여유', '적정', '과밀', '부족'];
 
 // A/B/C 구성 방향안을 정규화한다 (라벨 누락 시 순서대로 A·B·C 부여).
 export function normalizeSeriesProposals(input: unknown): SeriesProposal[] {

@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { OriginalArchive, ArchiveVolume, ArchiveChapter, Message } from '@/types';
+import type { OriginalArchive, ArchiveVolume, ArchiveChapter, ArchiveUploadRecord, Message } from '@/types';
 import { MODELS, type ModelId } from '@/lib/models';
 
 interface Props {
@@ -13,6 +13,10 @@ interface Props {
   onRemoveChapter: (volumeId: string, chapterId: string) => void;
   // 원문(파일/텍스트)을 AI로 화 단위 자동 분할해 새 권으로 추가 (권 번호는 자동)
   onAutoSplit: (opts: { file?: File; text?: string }) => Promise<boolean>;
+  // 진행 여부와 업로드 기록은 페이지가 들고 있다 — 탭을 옮겼다 돌아와도 유지되도록
+  splitting: boolean;
+  uploads: ArchiveUploadRecord[];
+  onClearUploads: () => void;
   // 아카이브 Q&A 채팅 ("~한 장면 몇 화야?")
   messages: Message[];
   chatLoading: boolean;
@@ -35,21 +39,19 @@ function Highlight({ text, query }: { text: string; query: string }) {
 }
 
 // ── 원문 업로드 → 화 자동 정리 (핵심 액션) ──
-function AutoSplitBox({ model, onModelChange, onAutoSplit }: {
+function AutoSplitBox({ model, onModelChange, onAutoSplit, busy }: {
   model: ModelId;
   onModelChange: (m: ModelId) => void;
   onAutoSplit: (opts: { file?: File; text?: string }) => Promise<boolean>;
+  busy: boolean;   // 페이지가 소유 — 탭 전환으로 이 컴포넌트가 언마운트돼도 유지된다
 }) {
-  const [busy, setBusy] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [dragOver, setDragOver] = useState(false);
 
   async function runFile(file: File) {
     if (busy) return;
-    setBusy(true);
     await onAutoSplit({ file });
-    setBusy(false);
   }
 
   function onDrop(e: React.DragEvent) {
@@ -61,9 +63,7 @@ function AutoSplitBox({ model, onModelChange, onAutoSplit }: {
   }
   async function runPaste() {
     if (busy || !pasteText.trim()) return;
-    setBusy(true);
     const ok = await onAutoSplit({ text: pasteText });
-    setBusy(false);
     if (ok) { setPasteText(''); setShowPaste(false); }
   }
 
@@ -165,6 +165,7 @@ function ChapterCard({ chapter, onUpdate, onRemove }: {
 
 export default function ArchivePanel({
   archive, model, onModelChange, onUpdateVolume, onRemoveVolume, onUpdateChapter, onRemoveChapter, onAutoSplit,
+  splitting, uploads, onClearUploads,
   messages, chatLoading, onAsk,
 }: Props) {
   type ArchiveView = 'list' | 'search' | 'upload' | 'chat';
@@ -173,20 +174,6 @@ export default function ArchivePanel({
   const [openVolumes, setOpenVolumes] = useState<Record<string, boolean>>({});
   const [chatInput, setChatInput] = useState('');
   const chatBottomRef = useRef<HTMLDivElement>(null);
-
-  // 업로드 기록 — 무엇을 올렸고 완료/실패했는지 서브탭을 오가도 볼 수 있게 유지
-  type UploadRecord = { id: string; name: string; status: 'uploading' | 'done' | 'error' };
-  const [uploadRecords, setUploadRecords] = useState<UploadRecord[]>([]);
-
-  // onAutoSplit을 감싸 업로드 진행/완료/실패 상태를 기록으로 남긴다
-  async function trackedAutoSplit(opts: { file?: File; text?: string }): Promise<boolean> {
-    const id = crypto.randomUUID();
-    const name = opts.file?.name ?? '붙여넣은 텍스트';
-    setUploadRecords((u) => [...u, { id, name, status: 'uploading' }]);
-    const ok = await onAutoSplit(opts);
-    setUploadRecords((u) => u.map((r) => (r.id === id ? { ...r, status: ok ? 'done' : 'error' } : r)));
-    return ok;
-  }
 
   useEffect(() => { chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
 
@@ -341,22 +328,22 @@ export default function ArchivePanel({
       {/* ── 업로드 ── */}
       {view === 'upload' && (
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3">
-          <AutoSplitBox model={model} onModelChange={onModelChange} onAutoSplit={trackedAutoSplit} />
+          <AutoSplitBox model={model} onModelChange={onModelChange} onAutoSplit={onAutoSplit} busy={splitting} />
 
           {/* 업로드 기록 — 무엇을 올렸고 완료/실패했는지 */}
-          {uploadRecords.length > 0 && (
+          {uploads.length > 0 && (
             <div className="rounded-xl border border-gray-200 bg-white p-3">
               <div className="flex items-center justify-between mb-2">
                 <p className="text-[11px] font-semibold text-gray-600">업로드 기록</p>
                 <button
-                  onClick={() => setUploadRecords((u) => u.filter((r) => r.status === 'uploading'))}
+                  onClick={onClearUploads}
                   className="text-[10px] text-gray-400 hover:text-gray-600"
                 >
                   기록 지우기
                 </button>
               </div>
               <div className="space-y-1.5">
-                {uploadRecords.map((r) => (
+                {uploads.map((r) => (
                   <div key={r.id} className="flex items-center gap-2 text-xs">
                     <span className="shrink-0">
                       {r.status === 'uploading' ? '⏳' : r.status === 'done' ? '✅' : '❌'}

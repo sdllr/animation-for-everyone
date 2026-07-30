@@ -1,7 +1,7 @@
 'use client';
 import { useState } from 'react';
 import type {
-  SeriesPlan, EpisodePlan, PlanningData, SeriesProposal, SeriesSkeleton, SeriesArc,
+  SeriesPlan, EpisodePlan, PlanningData, SeriesProposal, SeriesArc,
   FitVerdict, EpisodeOptionalField,
 } from '@/types';
 import { EPISODE_OPTIONAL_FIELDS } from '@/types';
@@ -12,6 +12,8 @@ const FIT_CLS: Record<FitVerdict, string> = {
   여유: 'bg-sky-50 text-sky-700 border-sky-200',
   적정: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   과밀: 'bg-amber-50 text-amber-700 border-amber-200',
+  // '부족'은 구성으로 해결되지 않는다 (아카이브를 더 채우거나 목표 회차를 줄여야 함) — 가장 강하게 표시
+  부족: 'bg-rose-50 text-rose-700 border-rose-200',
 };
 
 interface Props {
@@ -25,26 +27,27 @@ interface Props {
   proposals: SeriesProposal[]; // A/B/C 구성 방향안
   expandingLabel: string | null; // 회차 배분 중인 안 라벨
   progress: string;              // 아크별 생성 진행 상황 ('' 이면 진행 중 아님)
-  skeletons: SeriesSkeleton[];   // 시즌 뼈대 3안
   arcBusy: number | null;        // 개별 재생성 중인 아크 인덱스
   episodeFields: EpisodeOptionalField[];  // 화별 구성표에 넣을 선택 항목
   onEpisodeFieldsChange: (fields: EpisodeOptionalField[]) => void;
   onGenerate: () => void;
   onChooseProposal: (p: SeriesProposal) => void;
-  onChooseSkeleton: (s: SeriesSkeleton) => void;
   onRegenerateArc: (arcIndex: number) => void;
   onUpdateEpisode: (id: string, patch: Partial<EpisodePlan>) => void;
   onRemoveEpisode: (id: string) => void;
   onAddEpisode: () => void;
   onGoArchive: () => void;     // 원작 아카이브 탭으로 이동
+  // 목표 분량을 여기서도 고칠 수 있게 한다. 값을 따로 두지 않고 기획 데이터를 그대로 쓰므로
+  // 기획 탭과 항상 같은 값이다 — 두 곳을 맞추는 동기화 코드가 필요 없다.
+  onPlanningChange: (key: 'episodeCount' | 'runtime', value: string) => void;
 }
 
 export default function SeriesPanel({
   seriesPlan, planning, hasArchive, model, onModelChange,
-  generating, note, proposals, expandingLabel, progress, skeletons, arcBusy,
+  generating, note, proposals, expandingLabel, progress, arcBusy,
   episodeFields, onEpisodeFieldsChange,
-  onGenerate, onChooseProposal, onChooseSkeleton, onRegenerateArc,
-  onUpdateEpisode, onRemoveEpisode, onAddEpisode, onGoArchive,
+  onGenerate, onChooseProposal, onRegenerateArc,
+  onUpdateEpisode, onRemoveEpisode, onAddEpisode, onGoArchive, onPlanningChange,
 }: Props) {
   const episodes = seriesPlan.episodes ?? [];
   const arcs = seriesPlan.arcs ?? [];
@@ -66,6 +69,9 @@ export default function SeriesPanel({
   }
   const ungrouped = episodes.filter((e) => e.arcIndex === undefined || e.arcIndex >= arcs.length);
   if (ungrouped.length > 0) groups.push({ arc: null, index: -1, items: ungrouped });
+  // 러닝타임은 "24분" 형태로 저장한다 (기획 탭·AI 프롬프트에서 단위가 보여야 해서).
+  // 기획 탭에서 "약 24분"처럼 자유롭게 적었을 수도 있으므로 숫자만 관대하게 뽑아 쓴다.
+  const runtimeMinutes = (planning.runtime ?? '').match(/\d+/)?.[0] ?? '';
   // 이미 만들어진 구성표는 그때 고른 항목대로 보여준다 (지금 체크박스와 어긋나도 데이터를 숨기지 않게)
   const shownFields = seriesPlan.fields ?? episodeFields;
   const has = (k: EpisodeOptionalField) => shownFields.includes(k);
@@ -75,33 +81,82 @@ export default function SeriesPanel({
       episodeFields.includes(k) ? episodeFields.filter((f) => f !== k) : [...episodeFields, k],
     );
   };
-  const lengthBits = [
-    planning.episodeCount && `회차 ${planning.episodeCount}`,
-    planning.runtime && `러닝타임 ${planning.runtime}`,
-  ].filter(Boolean) as string[];
+  // 회차 수와 러닝타임이 있어야 "원작 몇 권이 몇 화에 들어가는지"를 숫자로 환산할 수 있다.
+  // 없으면 AI가 분량을 임의로 가정해 커버 범위·시즌 경계가 근거 없이 나온다.
+  // 숫자가 있어야 환산이 되므로 "미정"처럼 글자만 있는 경우는 없는 것으로 본다.
+  const hasLength = /\d/.test(planning.episodeCount ?? '') && /\d/.test(planning.runtime ?? '');
+  const blockReason = !hasArchive ? '원작 아카이브를 먼저 정리해주세요'
+    : !hasLength ? '회차 수와 러닝타임을 먼저 채워주세요' : '';
 
   const inputCls = 'bg-white border-gray-200 text-gray-700 focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100';
   const busy = generating || expandingLabel !== null || arcBusy !== null;
+
+  // 고른 안이 지금 보이는 3안 목록 안에 있는지 — 라벨(A·B·C)은 새 batch에도 다시 붙으므로 id로 본다.
+  // 구성표가 이 3안으로 만든 것인지 판단하는 기준이 된다.
+  const appliedInList = proposals.length > 0
+    && proposals.some((p) => p.id === seriesPlan.appliedProposal?.id);
+
+  // 회차는 아크마다 따로 만든다(한 번에 다 만들면 AI 응답 한도에 걸려 잘린다). 그래서 첫 아크만
+  // 채운 상태가 "48화로 잡았는데 12화만 나왔다"로 읽힌다 — 몇 개가 남았는지 항상 보이게 한다.
+  const filledArcs = arcs.filter((_, i) => episodes.some((e) => e.arcIndex === i)).length;
+  const emptyArcs = arcs.length - filledArcs;
+  const targetEpisodes = Number((planning.episodeCount ?? '').match(/\d+/)?.[0] ?? 0);
 
   return (
     <div className="w-full h-full flex flex-col bg-white overflow-hidden">
       <div className="px-5 py-4 border-b border-gray-100">
         <h2 className="text-sm font-bold text-gray-800">시리즈 구성</h2>
-        <p className="text-xs text-gray-400 mt-0.5">원작 아카이브와 러닝타임을 근거로 구성 방향 3안을 비교하고, 고른 안을 회차별로 펼쳐요</p>
+        <p className="text-xs text-gray-400 mt-0.5">구성 방향 3안 비교 → 고른 안으로 아크 구조 → 아크별 회차 채우기</p>
       </div>
 
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
         {/* 목표 분량 + 제안 실행 */}
         <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[11px] font-semibold text-gray-500">목표 분량</span>
-            {lengthBits.length > 0 ? (
-              lengthBits.map((b) => (
-                <span key={b} className="text-[11px] bg-white border border-gray-200 rounded-full px-2 py-0.5 text-gray-600">{b}</span>
-              ))
-            ) : (
-              <span className="text-[11px] text-gray-400">미정 — 기획 탭에서 회차 수·러닝타임을 채우면 분량 환산이 정확해져요 (없으면 AI가 제안)</span>
-            )}
+          {/* 목표 분량은 기획 탭 값이지만, 구성의 전제라서 여기서도 바로 고칠 수 있게 둔다.
+              같은 planning 데이터를 쓰므로 한쪽에서 고치면 다른 쪽에도 그대로 반영된다. */}
+          <div className="flex items-end gap-2 flex-wrap">
+            <span className="text-[11px] font-semibold text-gray-500 pb-1.5">목표 분량</span>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[9px] text-gray-400">회차 수</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  value={(planning.episodeCount ?? '').match(/\d+/)?.[0] ?? ''}
+                  placeholder="12"
+                  disabled={busy}
+                  onChange={(e) => onPlanningChange('episodeCount', e.target.value.replace(/\D/g, ''))}
+                  className={`w-20 border rounded-md px-2 py-1 text-xs outline-none transition-colors disabled:opacity-50 ${
+                    planning.episodeCount?.trim() ? inputCls : 'bg-white border-amber-300 text-gray-700 focus:border-amber-400 focus:ring-2 focus:ring-amber-100'
+                  }`}
+                />
+                <span className="text-[10px] text-gray-500">화</span>
+              </div>
+            </label>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[9px] text-gray-400">러닝타임 (1화 기준)</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  value={runtimeMinutes}
+                  placeholder="24"
+                  disabled={busy}
+                  // 저장은 "24분"으로 — 기획 탭과 AI 프롬프트에서 단위 없이 숫자만 보이면 해석이 갈린다
+                  onChange={(e) => {
+                    const n = e.target.value.replace(/\D/g, '');
+                    onPlanningChange('runtime', n ? `${n}분` : '');
+                  }}
+                  className={`w-20 border rounded-md px-2 py-1 text-xs outline-none transition-colors disabled:opacity-50 ${
+                    runtimeMinutes ? inputCls : 'bg-white border-amber-300 text-gray-700 focus:border-amber-400 focus:ring-2 focus:ring-amber-100'
+                  }`}
+                />
+                <span className="text-[10px] text-gray-500">분</span>
+              </div>
+            </label>
+            <span className="text-[10px] text-gray-400 pb-1.5">기획 탭과 같은 값이에요</span>
           </div>
 
           {/* 구성표에 넣을 항목 — 필수 2개는 고정, 나머지 4개는 선택 */}
@@ -150,13 +205,19 @@ export default function SeriesPanel({
             <button
               type="button"
               onClick={onGenerate}
-              disabled={busy || !hasArchive}
-              title={!hasArchive ? '원작 아카이브를 먼저 정리해주세요' : ''}
+              disabled={busy || !hasArchive || !hasLength}
+              title={blockReason}
               className="ml-auto px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors"
             >
-              {generating ? '구성안 만드는 중…' : proposals.length > 0 || episodes.length > 0 ? '구성안 다시 받기' : '구성 방향 3안 제안받기'}
+              {generating ? '구성안 만드는 중…' : proposals.length > 0 || episodes.length > 0 ? '구성안 다시 받기' : '구성방향 제안받기'}
             </button>
           </div>
+
+          {hasArchive && !hasLength && (
+            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3 leading-relaxed">
+              구성 방향은 <b>원작 분량이 목표 러닝타임에 들어가는지</b>를 숫자로 따져서 나눠요. 비어 있으면 AI가 분량을 임의로 가정해 커버 범위가 근거 없이 정해지니, 위 두 칸을 먼저 채워주세요.
+            </p>
+          )}
 
           {!hasArchive && (
             <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3 leading-relaxed">
@@ -188,10 +249,13 @@ export default function SeriesPanel({
         {/* A/B/C 구성 방향안 — 커버 범위·분량 환산·시즌 마무리를 나란히 비교 */}
         {proposals.length > 0 && (
           <div>
-            <p className="text-[11px] font-semibold text-gray-500 mb-2">구성 방향 비교 — 하나를 고르면 회차별로 펼쳐요</p>
+            <p className="text-[11px] font-semibold text-gray-500 mb-2">구성 방향 비교 — 하나를 고르면 아크 구조를 짜요</p>
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 items-start">
               {proposals.map((p) => {
-                const chosen = seriesPlan.appliedLabel === p.label;
+                // 선택 표시는 라벨이 아니라 방향안 id로 맞춘다. 라벨(A·B·C)은 새로 받은 3안에도
+                // 그대로 다시 붙으므로, 라벨로 비교하면 "구성안 다시 받기" 후 내용이 전혀 다른
+                // 새 B안이 예전에 고른 B안인 것처럼 선택돼 보인다.
+                const chosen = !!seriesPlan.appliedProposal && seriesPlan.appliedProposal.id === p.id;
                 return (
                   <div
                     key={p.id}
@@ -251,7 +315,7 @@ export default function SeriesPanel({
                           : 'bg-emerald-500 hover:bg-emerald-600 text-white'
                       }`}
                     >
-                      {expandingLabel === p.label ? '회차 짜는 중…' : chosen ? '이 안으로 다시 짜기' : `${p.label}안으로 회차 짜기`}
+                      {expandingLabel === p.label ? '구조 짜는 중…' : chosen ? '이 안으로 구조 다시 짜기' : `${p.label}안으로 구조 짜기`}
                     </button>
                   </div>
                 );
@@ -260,48 +324,15 @@ export default function SeriesPanel({
           </div>
         )}
 
-        {/* 시즌 뼈대 3안 — 같은 방향 안에서 아크를 어떻게 끊을지 고른다 */}
-        {skeletons.length > 0 && (
-          <div>
-            <p className="text-[11px] font-semibold text-gray-500 mb-2">시즌 뼈대 비교 — 하나를 고르면 아크별로 회차를 채워요</p>
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 items-start">
-              {skeletons.map((s) => (
-                <div key={s.id} className="rounded-xl border border-gray-200 bg-white px-4 py-3 shadow-sm flex flex-col gap-2.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-500 text-white">{s.label}안</span>
-                    <span className="text-xs font-semibold text-gray-800">{s.title}</span>
-                    <span className="text-[10px] text-gray-400 ml-auto">아크 {s.arcs.length}개</span>
-                  </div>
-
-                  {s.approach && <p className="text-[11px] text-gray-600 leading-relaxed">{s.approach}</p>}
-
-                  {s.overview && (
-                    <div className="rounded-lg bg-gray-50 border border-gray-100 px-2.5 py-2">
-                      <p className="text-[9px] font-semibold text-gray-500">구성 총평</p>
-                      <p className="text-[11px] text-gray-600 leading-relaxed mt-0.5 whitespace-pre-wrap">{s.overview}</p>
-                    </div>
-                  )}
-
-                  <div className="space-y-1">
-                    {s.arcs.map((a, i) => (
-                      <div key={a.id} className="flex items-baseline gap-1.5">
-                        <span className="text-[10px] text-gray-400 shrink-0 tabular-nums">{a.episodeRange || `${i + 1}`}</span>
-                        <span className="text-[11px] text-gray-700 font-medium">{a.name || `아크 ${i + 1}`}</span>
-                      </div>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onChooseSkeleton(s)}
-                    disabled={busy}
-                    className="mt-auto px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500 hover:bg-indigo-600 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    {expandingLabel === s.label ? '회차 채우는 중…' : `${s.label}안으로 회차 채우기`}
-                  </button>
-                </div>
-              ))}
-            </div>
+        {/* 새 3안을 받았는데 예전 구성표가 아래 그대로 남아 있으면, 이미 확정된 것처럼 보인다.
+            지우면 작업물이 날아가니 지우지 않고, 아직 고르기 전이라는 것만 분명히 알린다. */}
+        {/* 아래 구성표가 지금 보이는 3안과 짝이 맞지 않을 때만 경고한다.
+            고른 안이 목록에 있으면 그 표는 이 3안으로 만든 것이므로 낡은 게 아니다. */}
+        {!appliedInList && groups.length > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+            <p className="text-[11px] text-amber-800 leading-relaxed">
+              아래는 <strong>이전에 만든 구성표</strong>예요. 위 3안 중 하나를 골라 &ldquo;회차 짜기&rdquo;를 눌러야 새 구성이 만들어지고, 그때 이 표가 대체됩니다.
+            </p>
           </div>
         )}
 
@@ -334,11 +365,38 @@ export default function SeriesPanel({
           </div>
         )}
 
-        {/* 화별 구성표 — 아크로 묶고, 클릭한 행만 펼쳐서 편집 */}
-        {episodes.length === 0 ? (
+        {/* 아크 진행 상황 — 회차를 아크마다 하나씩 만들어야 하므로, 남은 아크 수와
+            현재/목표 화수를 같이 보여줘야 "왜 목표보다 적게 나왔지"로 읽히지 않는다. */}
+        {arcs.length > 0 && emptyArcs > 0 && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2">
+            <p className="text-[11px] text-sky-900 leading-relaxed">
+              아크 {arcs.length}개 중 <strong>{filledArcs}개 채움 · {emptyArcs}개 남음</strong>
+              {targetEpisodes > 0 && <> — 현재 <strong>{episodes.length}화</strong> / 목표 {targetEpisodes}화</>}
+            </p>
+            <p className="text-[11px] text-sky-800 leading-relaxed mt-1">
+              회차는 아크마다 따로 만들어요 (한 번에 다 만들면 AI 응답이 중간에 잘려요).
+              아직 비어 있는 아크의 <strong>&ldquo;회차 만들기&rdquo;</strong>를 차례로 눌러 목표 화수까지 채워주세요.
+            </p>
+          </div>
+        )}
+
+        {/* 아크는 다 찼는데 화수가 목표와 어긋난 경우 — AI가 아크별로 적게/많게 만든 것이므로
+            해당 아크만 "다시 만들기"로 손보게 알려준다. */}
+        {arcs.length > 0 && emptyArcs === 0 && targetEpisodes > 0 && episodes.length !== targetEpisodes && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+            <p className="text-[11px] text-amber-800 leading-relaxed">
+              아크는 모두 채웠지만 <strong>총 {episodes.length}화</strong>로 목표 {targetEpisodes}화와 달라요.
+              화수가 어긋난 아크의 &ldquo;다시 만들기&rdquo;를 누르거나, 아래에서 회차를 직접 추가·삭제해 맞춰주세요.
+            </p>
+          </div>
+        )}
+
+        {/* 화별 구성표 — 아크로 묶고, 클릭한 행만 펼쳐서 편집.
+            아크만 있고 회차가 아직 없어도(생성 실패 등) 목록을 그려야 "회차 만들기"를 누를 수 있다. */}
+        {groups.length === 0 ? (
           proposals.length === 0 && (
             <p className="text-[11px] text-gray-300 px-3 py-6 border border-dashed border-gray-200 rounded-lg text-center">
-              아직 구성이 없어요. 위에서 &ldquo;구성 방향 3안 제안받기&rdquo;를 눌러보세요.
+              아직 구성이 없어요. 위에서 &ldquo;구성방향 제안받기&rdquo;를 눌러보세요.
             </p>
           )
         ) : (
