@@ -294,14 +294,19 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [title, planningMsgs, planning, planningStatuses, researchMsgs, research, researchStatuses, researchMode, uploadedSources, pendingChanges, archive, archiveMsgs, seriesPlan, seriesProposals]);
 
-  /* ── 예산 소진 모델 자동 회피 ──
-     선택된 모델의 프로바이더 예산이 소진되면(서버도 차단하지만) 예산이 남은 모델로 자동 전환해
-     소진된 프로바이더가 아예 호출되지 않도록 한다. */
+  /* ── 예산 소진 모델 자동 회피 (페이지를 열었을 때 한 번만) ──
+     기본값(Gemini)이나 예전에 저장된 선택이 이미 예산 소진 상태로 열리면, 예산이 남은
+     모델로 한 번 바꿔준다. 그 이후 사용자가 드롭다운에서 직접 고른 모델은 절대 건드리지
+     않는다 — deps에서 `model`을 뺐다. 예전엔 `model`이 deps에 있어서, 사용자가 GPT를 고를
+     때마다 이 effect가 다시 돌며 "앱이 자체 집계한 예산" 기준으로 되돌려버렸다. 이 예산은
+     프로바이더 콘솔의 실제 잔액과 다를 수 있는 값이라(관리자가 정한 임의의 한도), 실제로는
+     크레딧이 남은 모델을 사용자가 골라도 강제로 Gemini로 되돌아가는 문제가 있었다. */
   useEffect(() => {
     if (providerUsagePct[PROVIDER_OF_MODEL[model]] < 100) return;
     const fallback = MODELS.find((m) => providerUsagePct[PROVIDER_OF_MODEL[m.id as ModelId]] < 100);
     if (fallback && fallback.id !== model) setModel(fallback.id as ModelId);
-  }, [providerUsagePct, model]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [providerUsagePct]);
 
   /* ── 프로젝트 로드 ── */
   /* 이미 저장된 데이터에 남아 있는 Claude 웹 검색 인용 태그(<cite index="…">…</cite>)를 불러올 때 정리.

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
-import { runChat, transientStatus, quotaExhausted, BudgetLockedError, type ChatPayload } from '@/lib/chat/engine';
+import { runChat, transientStatus, quotaExhausted, providerErrorHint, BudgetLockedError, type ChatPayload } from '@/lib/chat/engine';
 import { estimateCostUsd, type TokenUsage } from '@/lib/usage';
 
 // AI 호출은 길다. after()는 이 라우트의 제한 시간 안에서만 돌기 때문에 넉넉히 잡는다.
@@ -123,8 +123,12 @@ function usageRow(r: {
 // 사용자에게 그대로 보여줄 실패 사유. 원인별로 다음 행동이 다르므로 구분해서 남긴다.
 function failureMessage(e: unknown): string {
   if (e instanceof BudgetLockedError) return e.message;
-  // 크레딧·쿼터 소진은 기다려도 안 풀린다 — "혼잡"으로 안내하면 원인을 못 찾고 계속 재시도한다
-  if (quotaExhausted(e)) return '이 모델의 API 크레딧·쿼터가 소진됐어요. 다른 모델을 선택하거나 해당 제공사 콘솔에서 결제·쿼터를 확인해주세요.';
+  // 크레딧·쿼터 소진은 기다려도 안 풀린다 — "혼잡"으로 안내하면 원인을 못 찾고 계속 재시도한다.
+  // 오탐 가능성이 남아 있으므로 원문 메시지를 함께 보여줘 사용자가 실제 원인을 바로 확인할 수 있게 한다.
+  if (quotaExhausted(e)) {
+    const hint = providerErrorHint(e);
+    return `이 모델의 API 크레딧·쿼터가 소진됐어요. 다른 모델을 선택하거나 해당 제공사 콘솔에서 결제·쿼터를 확인해주세요.${hint ? ` (${hint})` : ''}`;
+  }
   if (transientStatus(e)) return 'AI 서버가 잠시 혼잡했어요. 다시 시도하거나 다른 모델을 선택해주세요.';
   return (e as { message?: string })?.message || '작업 중 오류가 발생했습니다.';
 }

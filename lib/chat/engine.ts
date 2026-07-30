@@ -18,7 +18,20 @@ interface AiResult { text: string; usage: TokenUsage; }
 // 사용자가 알 수 없다 (Gemini 무료 크레딧이 소진되면 429 + "prepayment credits are depleted").
 export function quotaExhausted(e: unknown): boolean {
   const msg = (e as { message?: string })?.message ?? '';
-  return /prepayment credits|credits are depleted|exceeded your current quota|quota exceeded|billing|insufficient_quota/i.test(msg);
+  // "billing" 단독으로 잡으면 안 된다 — 프로바이더들이 rate limit 같은 일시적 오류 메시지에도
+  // 문서 URL(.../account/billing, docs/billing#prepay)을 붙이기 때문에, 멀쩡한 과부하를
+  // "크레딧 소진"으로 오진하고 재시도까지 건너뛴다. 잔액·쿼터를 직접 가리키는 문구만 본다.
+  return /prepayment credits|credits? (?:are|is) depleted|insufficient_quota|exceeded your current quota|quota exceeded|plan and billing details|credit balance is too low/i
+    .test(msg);
+}
+
+// 프로바이더가 준 원문에서 사용자에게 보여줄 한 줄을 뽑는다.
+// 원인 문구를 버리면(예전 동작) 오진이 났을 때 무엇이 실제 에러였는지 추적할 수 없다.
+export function providerErrorHint(e: unknown): string {
+  const raw = ((e as { message?: string })?.message ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  // SDK가 URL·스택을 길게 붙이므로 앞부분만 남긴다
+  return raw.length > 200 ? `${raw.slice(0, 200)}…` : raw;
 }
 
 // 일시적 오류(503 과부하 / 429 rate limit)면 지수 백오프로 재시도 (analyze-source와 동일 패턴)

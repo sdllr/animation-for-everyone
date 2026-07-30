@@ -5,7 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import type { ResearchData } from '@/types';
 import { type TokenUsage, EMPTY_USAGE, claudeUsage, openaiUsage, geminiUsage, openaiResponsesUsage } from '@/lib/usage';
 import { checkBudgetLock, budgetLockMessage } from '@/lib/budgetGuard';
-import { quotaExhausted } from '@/lib/chat/engine';
+import { quotaExhausted, providerErrorHint } from '@/lib/chat/engine';
 import { PROVIDER_OF_MODEL } from '@/lib/budgets';
 
 interface AiResult { text: string; usage: TokenUsage; }
@@ -445,6 +445,27 @@ async function callOpenAI(text: string, modelId: string, p: Prompts): Promise<Ai
   return { text: response.choices[0].message.content ?? '', usage: openaiUsage(response.usage) };
 }
 
+// OpenAI Chat Completions는 file content part로 PDF를 직접 받는다 (file_data는 data URL 형식이어야
+// 해서 base64에 접두사를 다시 붙인다 — 클라이언트가 fileToBase64에서 이미 떼어낸 것과 반대).
+async function callOpenAIPdf(pdfBase64: string, modelId: string, p: Prompts): Promise<AiResult> {
+  const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  const response = await client.chat.completions.create({
+    model: modelId,
+    max_tokens: 16384,  // 소설 분량 분석 시 JSON이 잘리지 않도록 상향 (다른 PDF 함수와 동일)
+    messages: [
+      { role: 'system', content: p.system },
+      {
+        role: 'user',
+        content: [
+          { type: 'file', file: { filename: 'source.pdf', file_data: `data:application/pdf;base64,${pdfBase64}` } },
+          { type: 'text', text: p.userPrefix },
+        ],
+      },
+    ],
+  });
+  return { text: response.choices[0].message.content ?? '', usage: openaiUsage(response.usage) };
+}
+
 // ── 한 권 분량 텍스트 → 화 목록 분할 (출력 토큰 상향 — 화가 많으면 JSON이 길어짐) ──
 async function callGeminiSplit(text: string, p: Prompts): Promise<AiResult> {
   const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!);
@@ -492,6 +513,11 @@ function resolveClaudeModel(model: ModelId): string {
     case 'claude-fable':  return 'claude-fable-5';
     default:              return 'claude-haiku-4-5-20251001';
   }
+}
+
+// OpenAI 모델 별칭 → 실제 API 모델 ID (gpt-4.5만 preview 접미사가 붙는다) — resolveClaudeModel과 짝
+function resolveOpenAIModel(model: ModelId): string {
+  return model === 'gpt-4.5' ? 'gpt-4.5-preview' : model;
 }
 
 export async function POST(req: NextRequest) {
@@ -573,14 +599,19 @@ export async function POST(req: NextRequest) {
     // 한 권 분량 원문 → 화 목록 자동 분할
     if (mode === 'archive-split') {
       const sp: Prompts = { system: ARCHIVE_SPLIT_PROMPT, userPrefix: ARCHIVE_SPLIT_USER_PREFIX };
+      // 호출 시작 시점에 남긴다 — 실패로 끝나면 아래쪽 완료 로그는 안 찍히므로,
+      // 클라이언트가 실제로 어떤 model을 보냈는지(라우팅 분기 확인용) 여기서 먼저 기록한다.
+      console.log(`[archive-split] 요청 수신 model=${model} pdf=${!!pdfBase64}`);
       const splitResult: AiResult = pdfBase64
         ? (model.startsWith('claude')
             ? await withRetry(() => callClaudePdf(pdfBase64, resolveClaudeModel(model), sp), 'Claude Split PDF')
-            : await withRetry(() => callGeminiPdf(pdfBase64, sp), 'Gemini Split PDF'))
+            : model.startsWith('gpt')
+              ? await withRetry(() => callOpenAIPdf(pdfBase64, resolveOpenAIModel(model), sp), 'OpenAI Split PDF')
+              : await withRetry(() => callGeminiPdf(pdfBase64, sp), 'Gemini Split PDF'))
         : (model.startsWith('claude')
             ? await callClaudeSplit(text!, resolveClaudeModel(model), sp)
             : model.startsWith('gpt')
-              ? await callOpenAISplit(text!, model === 'gpt-4.5' ? 'gpt-4.5-preview' : model, sp)
+              ? await callOpenAISplit(text!, resolveOpenAIModel(model), sp)
               : await callGeminiSplit(text!, sp));
       const jsonMatch = splitResult.text.match(/```json\s*([\s\S]*?)\s*```/) ?? splitResult.text.match(/\{[\s\S]*\}/);
       let chapters: { number: string; title: string; summary: string; characters: string; sceneTags: string }[] = [];
@@ -605,11 +636,14 @@ export async function POST(req: NextRequest) {
     let result: AiResult = { text: '', usage: EMPTY_USAGE };
     const usedModel: ModelId = model;  // 실제 사용한 모델 — 사용량 기록 정확도용
     if (pdfBase64) {
-      // PDF는 네이티브 지원 모델로만 처리 — Claude 선택 시 Claude, 그 외(Gemini/OpenAI)는 Gemini로
-      // 과부하(503)여도 모델을 임의로 바꾸지 않음 — 재시도 후 실패 시 사용자에게 안내(아래 catch)
+      // 세 프로바이더 모두 PDF를 직접 받는다 (Claude: document 블록 / OpenAI: file 콘텐츠 파트 /
+      // Gemini: inlineData). 과부하(503)여도 모델을 임의로 바꾸지 않음 — 재시도 후 실패 시
+      // 사용자에게 안내(아래 catch).
       result = model.startsWith('claude')
         ? await withRetry(() => callClaudePdf(pdfBase64, resolveClaudeModel(model), p), 'Claude PDF')
-        : await withRetry(() => callGeminiPdf(pdfBase64, p), 'Gemini PDF');
+        : model.startsWith('gpt')
+          ? await withRetry(() => callOpenAIPdf(pdfBase64, resolveOpenAIModel(model), p), 'OpenAI PDF')
+          : await withRetry(() => callGeminiPdf(pdfBase64, p), 'Gemini PDF');
     } else {
       const t = text!;
       switch (model) {
@@ -660,10 +694,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ extracted, usage: result.usage, usedModel });
   } catch (e) {
     console.error('원작 분석 실패:', e);
-    // 크레딧·쿼터 소진은 기다려도 안 풀리므로 "혼잡"과 구분해서 안내한다
+    // 크레딧·쿼터 소진은 기다려도 안 풀리므로 "혼잡"과 구분해서 안내한다.
+    // 원문 메시지를 함께 보여줘 오탐이 나더라도 사용자가 바로 실제 원인을 볼 수 있게 한다.
     if (quotaExhausted(e)) {
+      const hint = providerErrorHint(e);
       return NextResponse.json(
-        { error: '이 모델의 API 크레딧·쿼터가 소진됐어요. 다른 모델을 선택하거나 해당 제공사 콘솔에서 결제·쿼터를 확인해주세요.' },
+        { error: `이 모델의 API 크레딧·쿼터가 소진됐어요. 다른 모델을 선택하거나 해당 제공사 콘솔에서 결제·쿼터를 확인해주세요.${hint ? ` (${hint})` : ''}` },
         { status: 402 },
       );
     }
