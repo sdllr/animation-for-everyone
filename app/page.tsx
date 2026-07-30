@@ -49,6 +49,23 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+// API 응답을 안전하게 JSON으로 읽는다. 요청이 우리 라우트에 닿기 전에 플랫폼(Vercel 등)이
+// 용량 초과(413)로 먼저 거부하면 본문이 "Request Entity Too Large" 같은 평문으로 온다.
+// 그걸 res.json()으로 바로 파싱하면 "Unexpected token 'R'..." 같은 원인 불명 에러가 뜬다 —
+// PDF를 base64로 올리는 모든 업로드(원작 분석·아카이브 자동분할·문서 임포트)가 이 위험에
+// 노출돼 있어서 호출부마다 따로 막지 않고 여기서 한 번에 처리한다.
+async function safeJson(res: Response) {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    if (res.status === 413 || /request entity too large/i.test(raw)) {
+      throw new Error('파일이 너무 커서 업로드하지 못했어요. PDF를 더 작게 나누거나, 내용을 텍스트로 붙여넣어주세요.');
+    }
+    throw new Error(`서버 응답을 처리하지 못했어요 (status ${res.status}).`);
+  }
+}
+
 // "○○ 리서치해줘 / 조사해줘 / 찾아줘 / 검색해줘" 형태에서 조사할 원작명만 뽑아낸다.
 // 모델 판단에 의존하지 않고 코드가 직접 감지 → 자동조사를 확실히 촉발하기 위함.
 // 매칭되지 않으면(일반 대화) null 반환.
@@ -488,7 +505,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages: next, model, planningData: planning, researchData: research, archiveData: archive }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('planning-chat', data.usage);
       setPlanningMsgs((prev) => [...prev, { role: 'assistant', content: data.text }]);
@@ -544,7 +561,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages: next, model, context: 'research', researchData: research, archiveData: archive }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('research-chat', data.usage);
       setResearchMsgs((prev) => [...prev, { role: 'assistant', content: data.text }]);
@@ -651,7 +668,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages: next, model, context: 'archive', archiveData: archive }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('archive-chat', data.usage);
       setArchiveMsgs((prev) => [...prev, { role: 'assistant', content: data.text }]);
@@ -846,7 +863,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: comp.title, model, mode: 'competitor', context: ourWorkContext() }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('competitor-analyze', data.usage, data.usedModel as ModelId | undefined);
 
@@ -1228,7 +1245,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...source, model }),  // mode 기본값 'source'
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) return;  // 리서치 채우기는 부가 기능이라 실패해도 아카이브 결과를 막지 않음
       recordUsage('research-analyze', data.usage, data.usedModel as ModelId | undefined);
 
@@ -1289,7 +1306,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('archive-split', data.usage, data.usedModel as ModelId | undefined);
 
@@ -1344,7 +1361,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('doc-import', data.usage, data.usedModel as ModelId | undefined);
 
@@ -1538,7 +1555,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, model, mode: 'metrics' }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('research-metrics', data.usage, data.usedModel as ModelId | undefined);
 
@@ -1598,7 +1615,7 @@ export default function Home() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: title, model, mode: 'discover' }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (data.error) throw new Error(data.error);
       recordUsage('research-discover', data.usage, data.usedModel as ModelId | undefined);
       const result = data.discover as DiscoverResult;
