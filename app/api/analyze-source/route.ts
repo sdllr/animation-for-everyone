@@ -66,6 +66,29 @@ function extractJsonBlock(text: string): string | null {
   return null;  // 균형 잡힌 닫는 괄호가 없음 (출력이 잘렸을 가능성)
 }
 
+// 모델이 "한 줄씩", "패턴들" 같은 복수형 지시를 배열/객체로 해석해 내보내는 일이 잦다.
+// 화면의 textarea는 문자열만 받으므로(문자열이 아니면 통째로 빈칸으로 보인다) 여기서 줄글로 펴준다.
+function toText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number') return String(v);
+  if (v == null || typeof v === 'boolean') return '';
+  if (Array.isArray(v)) {
+    return v
+      .map(toText)
+      .filter((s) => s.trim())
+      // 한 줄짜리 항목만 불릿을 붙인다 (여러 줄이면 불릿이 첫 줄에만 붙어 어긋나므로)
+      .map((s) => (s.includes('\n') ? s : `- ${s}`))
+      .join('\n');
+  }
+  if (typeof v === 'object') {
+    return Object.entries(v as Record<string, unknown>)
+      .map(([k, val]) => { const s = toText(val); return s ? `${k}: ${s}` : ''; })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
 // 원작 텍스트에서 IP 분석 보고서 필드를 추출하는 프롬프트
 const SYSTEM_PROMPT = `당신은 애니메이션 각색을 돕는 원작 IP 분석 전문가입니다. 사용자가 업로드한 원작 텍스트를 읽고, 원작 IP 분석 보고서에 필요한 정보를 추출하세요.
 
@@ -260,7 +283,11 @@ similarWorksList에는 실존하는 유사 작품·경쟁작을 3~5개 넣으세
 // 경쟁작 1개를 웹 검색으로 조사해 우리 작품 대비 분석하는 프롬프트
 const COMPETITOR_PROMPT = `당신은 애니메이션 기획을 위한 경쟁작 분석가입니다. 주어진 경쟁작을 웹에서 검색해 조사하고, 함께 제공되는 "우리 작품 정보"와 비교해 분석하세요.
 
-절대 규칙: 검색 결과와 장르 지식에 근거해 신중히 판단하되, 사실(성과·평가·반응)은 검색에서 확인된 범위에서만 쓰세요. 확신이 없는 항목은 빈 문자열("")로 두세요. 조회수·평점 같은 정확한 수치는 채우지 마세요.
+절대 규칙 — 항목을 두 종류로 나눠서 다르게 다루세요:
+1) **사실 항목** (성과·평가·반응·플랫폼처럼 검색으로 확인해야 하는 것): 검색에서 확인된 범위에서만 쓰고, 확인 안 되면 빈 문자열("")로 두세요. 조회수·평점 같은 정확한 수치는 채우지 마세요.
+2) **분석 항목** (strengths·cliches·avoid·leverage·differentiation): 이건 당신이 판단해서 쓰는 항목입니다. 작품 내용과 장르 지식에 근거해 **반드시 채우세요.** "검색으로 확인되지 않았다"는 이유로 비워두면 안 됩니다 — 분석이 이 기능의 목적입니다. 근거가 약한 판단은 "추정: "을 앞에 붙여 쓰되, 빈칸으로 남기지는 마세요.
+
+작품을 찾았다면(found: true) 분석 항목은 하나도 비워두지 마세요.
 
 검색이 끝나면 반드시 아래 JSON 형식으로만 응답하세요. JSON 외의 다른 설명은 붙이지 마세요.
 
@@ -277,6 +304,7 @@ const COMPETITOR_PROMPT = `당신은 애니메이션 기획을 위한 경쟁작 
   "note": "찾은 경우 한 줄 메모, 못 찾은 경우 이유"
 }
 \`\`\`
+found를 뺀 모든 값은 반드시 **문자열**로 쓰세요. 배열·객체·null은 쓰면 안 됩니다 — 항목이 여러 개면 줄바꿈(\\n)으로 구분해 한 문자열에 담으세요.
 leverage와 differentiation은 일반론이 아니라 반드시 "우리 작품 정보"의 설정·장르·방향에 비추어 구체적으로 쓰세요.`;
 
 type ModelId = 'gemini' | 'claude-haiku' | 'claude-sonnet' | 'claude-fable' | 'gpt-4o-mini' | 'gpt-4o' | 'gpt-4.5' | 'gpt-5.6-sol' | 'gpt-5.6-luna' | 'gpt-5.6-terra';
@@ -571,7 +599,18 @@ export async function POST(req: NextRequest) {
       if (!parsed) {
         console.warn(`[competitor] title="${text}" 파싱 실패. 출력 길이=${result.text.length}, 앞 500자:\n`, result.text.slice(0, 500));
       } else {
-        console.log(`[competitor] title="${text}" found=${competitor.found}`);
+        // 화면에 빈칸이 뜨는 원인은 두 가지라 구분해서 남긴다:
+        //  (a) 모델이 과도하게 신중해 정말 빈 문자열을 보냄  → 빈 필드=...
+        //  (b) 모델이 배열/객체로 보내 클라이언트가 버림      → 배열·객체=... (아래에서 문자열로 펴줌)
+        const FIELDS = ['summary', 'strengths', 'cliches', 'marketPosition', 'avoid', 'leverage', 'differentiation'];
+        const coerced = FIELDS.filter((k) => competitor[k] != null && typeof competitor[k] !== 'string');
+        for (const k of FIELDS) competitor[k] = toText(competitor[k]);
+        const empty = FIELDS.filter((k) => !String(competitor[k]).trim());
+        console.log(
+          `[competitor] title="${text}" found=${competitor.found}`
+          + (coerced.length ? ` 배열·객체→문자열=${coerced.join(',')}` : '')
+          + (empty.length ? ` 빈 필드=${empty.join(',')}` : ' 전 필드 채움'),
+        );
       }
       return NextResponse.json({ competitor, usage: result.usage, usedModel: discoverModel.alias });
     }
